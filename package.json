@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test:unit": "vitest run",
+    "test:property": "vitest run tests/unit/domain-property.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {
