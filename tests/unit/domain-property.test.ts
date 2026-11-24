@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import * as fc from 'fast-check';
 import { Card, Deck, type RandomSource, type Suit } from '../../Src/domain/cards';
 import { compareHandRanks, compareHands, evaluateHand, HandCategory } from '../../Src/domain/evaluator';
+import { PHYSICAL_SEAT_IDS, SeatMap } from '../../Src/domain/seat-map';
+import { actionOrder, createPositionSnapshot, type ActionStreet } from '../../Src/domain/positions';
 
 const PROPERTY_RUNS = 200;
 
@@ -117,6 +119,107 @@ describe('domain fast-check properties', () => {
           if (compareHandRanks(hands[0], hands[1]) <= 0 && compareHandRanks(hands[1], hands[2]) <= 0) {
             expect(compareHandRanks(hands[0], hands[2])).toBeLessThanOrEqual(0);
           }
+        },
+      ),
+    );
+  });
+
+  it('seat assignments are unique and use the approved stable fill order', () => {
+    verifyRuns(
+      fc.property(fc.integer({ min: 2, max: 9 }), (count) => {
+        const seatMap = SeatMap.create([
+          { playerId: 'human', kind: 'human' },
+          ...Array.from({ length: count - 1 }, (_, index) => ({
+            playerId: `ai-${index + 1}`,
+            kind: 'ai' as const,
+            rosterSlot: index + 1,
+          })),
+        ]);
+        expect(seatMap.assignments).toHaveLength(count);
+        expect(new Set(seatMap.assignments.map((assignment) => assignment.playerId)).size).toBe(count);
+        expect(new Set(seatMap.assignments.map((assignment) => assignment.physicalSeatId)).size).toBe(count);
+        expect(seatMap.assignmentForPlayer('human').physicalSeatId).toBe('P0');
+      }),
+    );
+  });
+
+  it('position snapshots remain stable while random action statuses are filtered', () => {
+    const preflopLabelsByCount: Readonly<Record<number, readonly string[]>> = {
+      2: ['BTN/SB', 'BB'],
+      3: ['BTN', 'SB', 'BB'],
+      4: ['CO', 'BTN', 'SB', 'BB'],
+      5: ['UTG', 'CO', 'BTN', 'SB', 'BB'],
+      6: ['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+      7: ['UTG', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+      8: ['UTG', 'UTG+1', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+      9: ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+    };
+    verifyRuns(
+      fc.property(
+        fc.integer({ min: 2, max: 9 }),
+        fc.integer({ min: 0, max: 8 }),
+        fc.integer({ min: 0, max: 8 }),
+        fc.array(fc.constantFrom<'active' | 'folded' | 'all-in'>('active', 'folded', 'all-in'), { minLength: 9, maxLength: 9 }),
+        fc.constantFrom<ActionStreet>('preflop', 'postflop'),
+        (count, buttonIndex, startSeatIndex, statuses, street) => {
+          const seatMap = SeatMap.create([
+            { playerId: 'human', kind: 'human' },
+            ...Array.from({ length: count - 1 }, (_, index) => ({
+              playerId: `ai-${index + 1}`,
+              kind: 'ai' as const,
+              rosterSlot: index + 1,
+            })),
+          ]);
+          const button = seatMap.assignments[buttonIndex % count].playerId;
+          const snapshot = createPositionSnapshot(seatMap, button);
+          const buttonSeat = seatMap.assignmentForPlayer(button).physicalSeatId;
+          const before = snapshot.assignments.map((assignment) => [
+            assignment.playerId,
+            assignment.physicalSeatId,
+            ...assignment.positions,
+          ]);
+          const states = snapshot.assignments.map((assignment, index) => ({
+            playerId: assignment.playerId,
+            status: statuses[index] ?? 'active',
+          }));
+          const order = actionOrder(snapshot, street, states);
+          const seatRing = seatMap.clockwiseAssignments(PHYSICAL_SEAT_IDS[startSeatIndex]);
+          const buttonRing = seatMap.clockwiseAssignments(buttonSeat).map((assignment) => assignment.playerId);
+          const preflopStart = count === 2 ? 0 : 3 % count;
+          const firstActorIndex = street === 'preflop' ? preflopStart : 1;
+          const actionRing = [...buttonRing.slice(firstActorIndex), ...buttonRing.slice(0, firstActorIndex)];
+          const expectedOrder = actionRing.filter((playerId) => states.find((state) => state.playerId === playerId)?.status === 'active');
+          const preflopRing = [...buttonRing.slice(preflopStart), ...buttonRing.slice(0, preflopStart)];
+
+          expect(seatMap.assignments).toHaveLength(count);
+          expect(new Set(seatMap.assignments.map((assignment) => assignment.physicalSeatId)).size).toBe(count);
+          expect(snapshot.assignments).toHaveLength(count);
+          expect(new Set(snapshot.assignments.map((assignment) => assignment.playerId))).toEqual(
+            new Set(seatMap.assignments.map((assignment) => assignment.playerId)),
+          );
+          expect(snapshot.assignments.every((assignment) =>
+            snapshot.assignments.filter((candidate) => candidate.playerId === assignment.playerId).length === 1,
+          )).toBe(true);
+          expect(snapshot.clockwisePlayerIds).toEqual(buttonRing);
+          expect(new Set(snapshot.clockwisePlayerIds).size).toBe(count);
+          expect(preflopRing.map((playerId) => snapshot.positionForPlayer(playerId).displayLabel))
+            .toEqual(preflopLabelsByCount[count]);
+          expect(snapshot.preflopFirstActor).toBe(preflopRing[0]);
+          expect(snapshot.postflopFirstActor).toBe(buttonRing[1]);
+          expect(seatRing.map((assignment) => assignment.playerId)).toEqual(
+            PHYSICAL_SEAT_IDS.slice(startSeatIndex).concat(PHYSICAL_SEAT_IDS.slice(0, startSeatIndex))
+              .flatMap((seatId) => {
+                const assignment = seatMap.assignmentAt(seatId);
+                return assignment ? [assignment.playerId] : [];
+              }),
+          );
+          expect(order).toEqual(expectedOrder);
+          expect(new Set(order).size).toBe(order.length);
+          expect(snapshot.assignments.map((assignment) => [
+            assignment.playerId,
+            assignment.physicalSeatId,
+            ...assignment.positions,
+          ])).toEqual(before);
         },
       ),
     );
