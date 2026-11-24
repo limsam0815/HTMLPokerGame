@@ -13,6 +13,7 @@ export type BettingRoundEndReason =
 export interface BettingPlayerState {
   readonly playerId: PlayerId;
   readonly streetContribution_u: number;
+  readonly handContribution_u: number;
   readonly remainingStack_u: number;
   readonly status: BettingPlayerStatus;
   readonly hasActed: boolean;
@@ -68,7 +69,11 @@ export interface BettingState {
 
 export interface BettingRoundPlayerInput {
   readonly playerId: PlayerId;
+  /** Chips already paid on this street, including any posted blind. */
   readonly streetContribution_u: number;
+  /** Total chips already paid this hand. Defaults to streetContribution_u. */
+  readonly handContribution_u?: number;
+  /** Stack after deducting the chips already paid. */
   readonly remainingStack_u: number;
   readonly status?: BettingPlayerStatus;
 }
@@ -118,6 +123,7 @@ export interface LegalTargetRange {
 export interface LegalEnvelope {
   readonly actorId: PlayerId;
   readonly street: BettingStreet;
+  readonly ruleRevision: string;
   readonly stateRevision: number;
   readonly decisionToken: string;
   readonly playerContribution_u: number;

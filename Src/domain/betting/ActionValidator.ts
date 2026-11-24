@@ -160,7 +160,11 @@ function updatedPlayers(
       : actor.status;
   return Object.freeze(state.players.map((player) => player.playerId === actorId
     ? markActorActed(
-        Object.freeze({ ...player, remainingStack_u: newStack }),
+        Object.freeze({
+          ...player,
+          remainingStack_u: newStack,
+          handContribution_u: player.handContribution_u + payment.paid_u,
+        }),
         payment.targetContribution_u,
         resultStatus,
       )

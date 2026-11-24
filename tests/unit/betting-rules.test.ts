@@ -11,6 +11,7 @@ interface RoundOptions {
   readonly lastFullRaiseIncrement_u?: number;
   readonly currentBetTo_u?: number;
   readonly contributions?: Readonly<Record<string, number>>;
+  readonly handContributions?: Readonly<Record<string, number>>;
   readonly stacks?: Readonly<Record<string, number>>;
   readonly stacksInActionOrder?: readonly number[];
   readonly contributionsInActionOrder?: readonly number[];
@@ -36,6 +37,7 @@ function createRound(options: RoundOptions = {}): BettingState {
   const players = positionSnapshot.clockwisePlayerIds.map((playerId) => ({
     playerId,
     streetContribution_u: options.contributions?.[playerId] ?? options.contributionsInActionOrder?.[firstPass.indexOf(playerId)] ?? 0,
+    handContribution_u: options.handContributions?.[playerId],
     remainingStack_u: options.stacks?.[playerId] ?? options.stacksInActionOrder?.[firstPass.indexOf(playerId)] ?? 1000,
     status: options.statuses?.[playerId],
   }));
@@ -449,6 +451,106 @@ describe('betting rule engine', () => {
     expect(legalEnvelopeFor(opened)?.minimumFullRaiseTo_u).toBe(200);
     const short = createRound({ bigBlind_u: 100, lastFullRaiseIncrement_u: 200, stacksInActionOrder: [60, 1000, 1000] });
     expect(act(short, 'bet', 60).lastFullRaiseIncrement_u).toBe(100);
+  });
+
+  it('keeps one BB as the full raise increment over an imported short opening bet', () => {
+    const state = createRound({
+      bigBlind_u: 100, currentBetTo_u: 60, lastFullRaiseIncrement_u: 60,
+      contributions: { 'ai-2': 60 }, stacks: { 'ai-2': 0 },
+    });
+    expect(legalEnvelopeFor(state)?.minimumFullRaiseTo_u).toBe(160);
+    expect(applyBettingAction(state, commandFor(state, 'raise', 159))).toMatchObject({
+      ok: false, error: { code: 'INVALID_TARGET' },
+    });
+    expect(act(state, 'raise', 160).lastFullRaiseIncrement_u).toBe(100);
+  });
+
+  it.each([179, 180])('checks personal reopening at the full 180u threshold after short raises (increase %i)', (increase) => {
+    let state = createRound({ count: 4, bigBlind_u: 100, stacksInActionOrder: [1000, 280, 1000, 180 + increase] });
+    state = act(state, 'bet', 180);
+    state = act(state, 'raise', 280);
+    const caller = state.currentActorId;
+    state = act(state, 'call');
+    state = act(state, 'raise', 180 + increase);
+    expect(state.lastFullRaiseIncrement_u).toBe(180);
+    expect(legalEnvelopeFor(state)).toMatchObject({
+      actorId: 'human', hasRaiseRights: increase === 180, minimumFullRaiseTo_u: 360 + increase,
+    });
+    state = act(state, 'call');
+    expect(legalEnvelopeFor(state)).toMatchObject({
+      actorId: caller, hasRaiseRights: false, raiseAvailable: false, callGap_u: increase - 100,
+    });
+  });
+
+  it('uses the nominal short BB in a multiway round and carries paid contributions to the next street', () => {
+    let state = createRound({
+      street: 'preflop', currentBetTo_u: 1,
+      contributions: { 'ai-1': 1, 'ai-2': 1 },
+      stacks: { human: 10, 'ai-1': 9, 'ai-2': 0 },
+    });
+    expect(legalEnvelopeFor(state)).toMatchObject({
+      callPayment_u: 2, minimumFullRaiseTo_u: 4,
+    });
+    state = act(state, 'call');
+    expect(legalEnvelopeFor(state)).toMatchObject({
+      actorId: 'ai-1', playerContribution_u: 1, remainingStack_u: 9, callPayment_u: 1,
+    });
+    state = act(state, 'call');
+    const flop = startNextBettingStreet(state, 'flop');
+    expect(flop.players).toEqual(expect.arrayContaining([
+      expect.objectContaining({ playerId: 'human', streetContribution_u: 0, handContribution_u: 2, remainingStack_u: 8 }),
+      expect.objectContaining({ playerId: 'ai-1', streetContribution_u: 0, handContribution_u: 2, remainingStack_u: 8 }),
+      expect.objectContaining({ playerId: 'ai-2', streetContribution_u: 0, handContribution_u: 1, status: 'all-in' }),
+    ]));
+    const bettor = flop.currentActorId;
+    expect(act(flop, 'bet', 2).players.find(({ playerId }) => playerId === bettor)).toMatchObject({
+      streetContribution_u: 2, handContribution_u: 4, remainingStack_u: 6,
+    });
+  });
+
+  it('adds only chips actually paid by a short all-in caller to imported hand contributions', () => {
+    const state = createRound({
+      currentBetTo_u: 10, contributions: { human: 2, 'ai-1': 10 },
+      handContributions: { human: 7 }, stacks: { human: 3 },
+    });
+    const result = applyBettingAction(state, commandFor(state, 'call'));
+    expect(result.ok && result.outcome.paid_u).toBe(3);
+    expect(result.state.players.find(({ playerId }) => playerId === 'human')).toMatchObject({
+      streetContribution_u: 5, handContribution_u: 10, remainingStack_u: 0, status: 'all-in',
+    });
+    expect(() => createRound({ contributions: { human: 2 }, handContributions: { human: 1 }, currentBetTo_u: 2 }))
+      .toThrow(/hand contribution/);
+    expect(() => createRound({ handContributions: { human: Number.MAX_SAFE_INTEGER }, stacks: { human: 1 } }))
+      .toThrow(/safe integer/);
+  });
+
+  it('uses the envelope version tuple and leaves no transition or success outcome on stale submissions', () => {
+    const state = createRound();
+    const envelope = legalEnvelopeFor(state)!;
+    expect(envelope).toMatchObject({
+      ruleRevision: state.ruleRevision, stateRevision: state.revision, decisionToken: state.decisionToken,
+    });
+    const command = {
+      ...commandFor(state, 'bet', 2),
+      ruleRevision: envelope.ruleRevision,
+      expectedStateRevision: envelope.stateRevision,
+      decisionToken: envelope.decisionToken,
+    };
+    for (const stale of [
+      { ...command, ruleRevision: 'D01-V0.9' },
+      { ...command, expectedStateRevision: command.expectedStateRevision + 1 },
+      { ...command, decisionToken: 'obsolete-token' },
+    ]) {
+      const rejected = applyBettingAction(state, stale);
+      expect(rejected).toEqual({ ok: false, state, error: { code: 'STALE_STATE', actionId: command.actionId } });
+      expect(rejected.state).toBe(state);
+      expect(rejected.state.actionReceipts).toHaveLength(0);
+    }
+    const accepted = applyBettingAction(state, command);
+    expect(accepted).toMatchObject({ ok: true, duplicate: false, outcome: { paid_u: 2 } });
+    expect(applyBettingAction(accepted.state, { ...command, actionId: 'old-decision' })).toMatchObject({
+      ok: false, error: { code: 'STALE_STATE' },
+    });
   });
 
   it('does not issue a LegalEnvelope to an out-of-turn player or when no one can respond to a bet', () => {

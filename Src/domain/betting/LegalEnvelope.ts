@@ -56,6 +56,7 @@ export function legalEnvelopeFor(state: BettingState, actorId?: PlayerId): Legal
   return Object.freeze({
     actorId: currentActorId,
     street: state.street,
+    ruleRevision: state.ruleRevision,
     stateRevision: state.revision,
     decisionToken: state.decisionToken as string,
     playerContribution_u: P,

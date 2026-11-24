@@ -81,13 +81,16 @@ function createState(
   },
 ): BettingState {
   let currentBetTo_u = fields.currentBetTo_u;
-  if (fields.street === 'preflop' && currentBetTo_u === fields.bigBlind_u &&
-      fields.players.filter((player) => player.status === 'active').length === 1) {
+  if (fields.street === 'preflop' && currentBetTo_u <= fields.bigBlind_u) {
     const bigBlindPosition = fields.positionSnapshot.assignments.find((seat) => seat.isBigBlind);
     const bigBlind = bigBlindPosition && getPlayer(fields.players, bigBlindPosition.playerId);
     if (bigBlind?.status === 'all-in' && bigBlind.streetContribution_u < fields.bigBlind_u) {
-      // Once the short BB has only one funded opponent, only chips actually posted can be matched.
-      currentBetTo_u = Math.max(...fields.players.map((player) => player.streetContribution_u));
+      const activeCount = fields.players.filter((player) => player.status === 'active').length;
+      if (activeCount > 1) currentBetTo_u = fields.bigBlind_u;
+      if (activeCount === 1) {
+        // A lone funded player can only match chips that were actually posted.
+        currentBetTo_u = Math.max(...fields.players.map((player) => player.streetContribution_u));
+      }
     }
   }
   const currentActorId = fields.pendingPlayerIds[0] ?? null;
@@ -126,8 +129,13 @@ function validatePlayerInputs(
     }
     if (inputById.has(input.playerId)) throw new RangeError(`Duplicate betting PlayerId: ${input.playerId}`);
     assertAmount(input.streetContribution_u, `${input.playerId} street contribution`);
+    const handContribution_u = input.handContribution_u ?? input.streetContribution_u;
+    assertAmount(handContribution_u, `${input.playerId} hand contribution`);
+    if (handContribution_u < input.streetContribution_u) {
+      throw new RangeError(`${input.playerId} hand contribution cannot be below the street contribution.`);
+    }
     assertAmount(input.remainingStack_u, `${input.playerId} remaining stack`);
-    if (input.streetContribution_u + input.remainingStack_u > Number.MAX_SAFE_INTEGER) {
+    if (handContribution_u + input.remainingStack_u > Number.MAX_SAFE_INTEGER) {
       throw new RangeError(`${input.playerId} total available amount exceeds the safe integer range.`);
     }
     if (input.status !== undefined && !['active', 'folded', 'all-in'].includes(input.status)) {
@@ -149,6 +157,7 @@ function validatePlayerInputs(
     return Object.freeze({
       playerId,
       streetContribution_u: input.streetContribution_u,
+      handContribution_u: input.handContribution_u ?? input.streetContribution_u,
       remainingStack_u: input.remainingStack_u,
       status,
       hasActed: false,
@@ -156,7 +165,7 @@ function validatePlayerInputs(
     });
   });
   const tableAmount = players.reduce(
-    (total, player) => total + player.streetContribution_u + player.remainingStack_u,
+    (total, player) => total + player.handContribution_u + player.remainingStack_u,
     0,
   );
   if (!Number.isSafeInteger(tableAmount)) {
@@ -187,7 +196,9 @@ export function createBettingRound(input: CreateBettingRoundInput): BettingState
   assertAmount(input.currentBetTo_u, 'currentBetTo_u');
   const suppliedIncrement_u = input.lastFullRaiseIncrement_u ?? input.bigBlind_u;
   assertAmount(suppliedIncrement_u, 'lastFullRaiseIncrement_u', false);
-  const lastFullRaiseIncrement_u = input.currentBetTo_u === 0 ? input.bigBlind_u : suppliedIncrement_u;
+  const lastFullRaiseIncrement_u = input.currentBetTo_u <= input.bigBlind_u
+    ? input.bigBlind_u
+    : Math.max(input.bigBlind_u, suppliedIncrement_u);
   const players = validatePlayerInputs(input.positionSnapshot, input.players);
   const highestContribution_u = Math.max(...players.map((player) => player.streetContribution_u));
   if (input.currentBetTo_u < highestContribution_u) {
