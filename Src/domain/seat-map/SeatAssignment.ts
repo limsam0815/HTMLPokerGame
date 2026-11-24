@@ -30,6 +30,8 @@ export interface P08RosterEntry {
 
 export interface P08SeatMapConfig {
   readonly seat_map_version: unknown;
+  readonly player_count: unknown;
+  readonly ai_count: unknown;
   readonly seat_order: unknown;
-  readonly roster: readonly P08RosterEntry[];
+  readonly roster: unknown;
 }

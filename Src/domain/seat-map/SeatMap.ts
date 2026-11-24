@@ -7,7 +7,6 @@ import {
 } from './SeatMapDefinition';
 import { isPhysicalSeatId, type PhysicalSeatId } from './PhysicalSeat';
 import type {
-  P08RosterEntry,
   P08SeatMapConfig,
   PlayerId,
   RosterEntry,
@@ -29,6 +28,10 @@ function validatePlayerId(playerId: unknown): asserts playerId is PlayerId {
   if (typeof playerId !== 'string' || playerId.trim() === '') {
     throw new TypeError('PlayerId must be a non-empty string.');
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export class SeatMap {
@@ -123,10 +126,16 @@ export class SeatMap {
 
   public static fromP08Roster(
     humanPlayerId: PlayerId,
-    roster: readonly P08RosterEntry[],
+    roster: unknown,
     definition: SeatMapDefinition = DEFAULT_SEAT_MAP_DEFINITION,
   ): SeatMap {
-    const parsedRoster: RosterEntry[] = roster.map((entry) => {
+    if (!Array.isArray(roster)) {
+      throw new TypeError('P08 roster must be an array.');
+    }
+    const parsedRoster: RosterEntry[] = roster.map((entry: unknown) => {
+      if (!isRecord(entry)) {
+        throw new TypeError('P08 roster entries must be objects.');
+      }
       if (typeof entry.ai_id !== 'string' || typeof entry.slot !== 'number' || !Number.isInteger(entry.slot)) {
         throw new TypeError('P08 roster entries require string ai_id and integer slot fields.');
       }
@@ -139,19 +148,42 @@ export class SeatMap {
   }
 
   public static fromP08Config(humanPlayerId: PlayerId, config: P08SeatMapConfig): SeatMap {
+    if (!isRecord(config)) {
+      throw new TypeError('P08 seat map config must be an object.');
+    }
     if (config.seat_map_version !== D03_SEAT_MAP_VERSION) {
       throw new RangeError(`Unsupported P08 seat_map_version: ${String(config.seat_map_version)}`);
     }
-    const seatOrder = typeof config.seat_order === 'string' ? [config.seat_order] : config.seat_order;
-    if (!Array.isArray(seatOrder) || seatOrder.length < 1 || seatOrder.length > D03_AI_SEAT_ORDER.length) {
-      throw new TypeError('P08 seat_order must be one to eight physical seats.');
+    const playerCount = config.player_count;
+    if (typeof playerCount !== 'number' || !Number.isInteger(playerCount) || playerCount < 2 || playerCount > 9) {
+      throw new RangeError('P08 player_count must be an integer between two and nine.');
     }
-    const expectedOrder = D03_AI_SEAT_ORDER.slice(0, seatOrder.length);
+    const aiCount = config.ai_count;
+    if (typeof aiCount !== 'number' || !Number.isInteger(aiCount) || aiCount !== playerCount - 1) {
+      throw new RangeError('P08 ai_count must equal player_count minus one.');
+    }
+    const seatOrder = config.seat_order;
+    if (!Array.isArray(seatOrder)) {
+      throw new TypeError('P08 seat_order must be an array.');
+    }
+    if (seatOrder.length !== aiCount) {
+      throw new RangeError('P08 seat_order length must match ai_count.');
+    }
+    if (seatOrder.some((seat) => !isPhysicalSeatId(seat))) {
+      throw new TypeError('P08 seat_order contains an invalid physical seat.');
+    }
+    if (new Set(seatOrder).size !== seatOrder.length) {
+      throw new RangeError('P08 seat_order cannot contain duplicate physical seats.');
+    }
+    const expectedOrder = D03_AI_SEAT_ORDER.slice(0, aiCount);
     if (expectedOrder.some((seat, index) => seat !== seatOrder[index])) {
       throw new RangeError('P08 seat_order does not match the approved D03 fill sequence.');
     }
-    if (!Array.isArray(config.roster) || config.roster.length !== seatOrder.length) {
-      throw new RangeError('P08 roster length must match seat_order length.');
+    if (!Array.isArray(config.roster)) {
+      throw new TypeError('P08 roster must be an array.');
+    }
+    if (config.roster.length !== aiCount) {
+      throw new RangeError('P08 roster length must match ai_count.');
     }
     return SeatMap.fromP08Roster(humanPlayerId, config.roster, DEFAULT_SEAT_MAP_DEFINITION);
   }
