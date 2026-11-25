@@ -6,14 +6,20 @@ import type { PlayerId } from '../seat-map/SeatAssignment';
 
 export type SettlementPlayerStatus = BettingPlayerState['status'];
 
-export interface SettlementPlayerInput extends Pick<BettingPlayerState, 'playerId' | 'handContribution_u' | 'status'> {
+export type PotStructurePlayerInput = Pick<BettingPlayerState, 'playerId' | 'handContribution_u' | 'status'>;
+
+export interface PotStructureInput {
+  readonly players: readonly PotStructurePlayerInput[];
+  readonly positionSnapshot: PositionSnapshot;
+}
+
+export interface SettlementPlayerInput extends PotStructurePlayerInput {
   /** Required only when this player must be compared against another eligible player. */
   readonly hand?: readonly CardFace[];
 }
 
-export interface SettlementInput {
+export interface SettlementInput extends PotStructureInput {
   readonly players: readonly SettlementPlayerInput[];
-  readonly positionSnapshot: PositionSnapshot;
 }
 
 export interface SettlementRefund {
@@ -28,8 +34,9 @@ export interface SettlementPayout {
   readonly amount_u: number;
 }
 
-export interface SettlementPot {
+export interface PotStructurePot {
   readonly potType: 'main' | 'side';
+  /** Zero-based ID within this hand's calculated structure, ordered by contribution threshold. */
   readonly potIndex: number;
   readonly fromThreshold_u: number;
   readonly throughThreshold_u: number;
@@ -37,6 +44,17 @@ export interface SettlementPot {
   readonly amount_u: number;
   readonly contributorIds: readonly PlayerId[];
   readonly eligiblePlayerIds: readonly PlayerId[];
+}
+
+export interface PotStructureResult {
+  readonly totalContributions_u: number;
+  readonly totalRefunds_u: number;
+  readonly totalPots_u: number;
+  readonly refunds: readonly SettlementRefund[];
+  readonly pots: readonly PotStructurePot[];
+}
+
+export interface SettlementPot extends PotStructurePot {
   readonly winnerIds: readonly PlayerId[];
   readonly winnerReason: 'sole-eligible' | 'hand-comparison';
   readonly payouts: readonly SettlementPayout[];
@@ -182,7 +200,9 @@ function validatePositionSnapshot(
   return ring;
 }
 
-function validateInput(input: SettlementInput): readonly SettlementPlayerInput[] {
+function validateInput<Player extends PotStructurePlayerInput>(
+  input: PotStructureInput & { readonly players: readonly Player[] },
+): readonly Player[] {
   if (!isRecord(input) || !Array.isArray(input.players)) {
     throw new SettlementError('INVALID_INPUT', 'Settlement input must contain a players array.');
   }
@@ -193,7 +213,7 @@ function validateInput(input: SettlementInput): readonly SettlementPlayerInput[]
   if (input.players.some((player) => !isRecord(player))) {
     throw new SettlementError('INVALID_INPUT', 'Settlement players must be objects.');
   }
-  const players = input.players as readonly SettlementPlayerInput[];
+  const players = input.players as readonly Player[];
   const playerIds = players.map((player) => player.playerId);
   assertUniqueIds(playerIds, 'Settlement players');
   validatePositionSnapshot(input.positionSnapshot, playerIds);
@@ -282,9 +302,10 @@ function validatePot(pot: SettlementPot): void {
   }
 }
 
-export function calculateSettlement(input: SettlementInput): SettlementResult {
-  const players = validateInput(input);
-  const playersById = new Map(players.map((player) => [player.playerId, player] as const));
+function buildPotStructure(
+  players: readonly PotStructurePlayerInput[],
+  onPot?: (pot: PotStructurePot) => void,
+): PotStructureResult {
   const totalContributions_u = players.reduce(
     (total, player) => addAmounts(total, player.handContribution_u, 'Total contributions'),
     0,
@@ -297,7 +318,7 @@ export function calculateSettlement(input: SettlementInput): SettlementResult {
     fromThreshold_u: number;
     throughThreshold_u: number;
   }>();
-  const pots: SettlementPot[] = [];
+  const pots: PotStructurePot[] = [];
   let previousThreshold_u = 0;
 
   for (const throughThreshold_u of thresholds) {
@@ -325,8 +346,6 @@ export function calculateSettlement(input: SettlementInput): SettlementResult {
       if (eligiblePlayerIds.length === 0) {
         throw new SettlementError('NO_ELIGIBLE_PLAYER', `No eligible player exists for threshold ${throughThreshold_u}.`);
       }
-      const winnerIds =
-        eligiblePlayerIds.length === 1 ? eligiblePlayerIds : compareEligibleHands(eligiblePlayerIds, playersById);
       const potIndex = pots.length;
       const pot = freezeObject({
         potType: potIndex === 0 ? 'main' : 'side',
@@ -337,12 +356,9 @@ export function calculateSettlement(input: SettlementInput): SettlementResult {
         amount_u: layerAmount_u,
         contributorIds,
         eligiblePlayerIds,
-        winnerIds,
-        winnerReason: eligiblePlayerIds.length === 1 ? 'sole-eligible' : 'hand-comparison',
-        payouts: allocatePotPayouts(layerAmount_u, winnerIds, input.positionSnapshot),
-      } satisfies SettlementPot);
-      validatePot(pot);
+      } satisfies PotStructurePot);
       pots.push(pot);
+      onPot?.(pot);
     }
     previousThreshold_u = throughThreshold_u;
   }
@@ -352,13 +368,46 @@ export function calculateSettlement(input: SettlementInput): SettlementResult {
   ));
   const totalRefunds_u = frozenRefunds.reduce((total, refund) => addAmounts(total, refund.amount_u, 'Total refunds'), 0);
   const totalPots_u = pots.reduce((total, pot) => addAmounts(total, pot.amount_u, 'Total pots'), 0);
+  if (addAmounts(totalRefunds_u, totalPots_u, 'Contribution conservation') !== totalContributions_u) {
+    throw new SettlementError('INVALID_INPUT', 'Contribution conservation failed.');
+  }
+  return freezeObject({
+    totalContributions_u,
+    totalRefunds_u,
+    totalPots_u,
+    refunds: frozenRefunds,
+    pots: freezeArray(pots),
+  });
+}
+
+/** Computes a read-only structure from the whole hand's contributions, without evaluating cards. */
+export function calculatePotStructure(input: PotStructureInput): PotStructureResult {
+  return buildPotStructure(validateInput(input));
+}
+
+export function calculateSettlement(input: SettlementInput): SettlementResult {
+  const players = validateInput(input);
+  const playersById = new Map(players.map((player) => [player.playerId, player] as const));
+  const pots: SettlementPot[] = [];
+  // Settle each layer as it is built to preserve the order of settlement errors.
+  const { totalContributions_u, totalRefunds_u, totalPots_u, refunds } = buildPotStructure(players, (pot) => {
+    const eligiblePlayerIds = pot.eligiblePlayerIds;
+    const winnerIds =
+      eligiblePlayerIds.length === 1 ? eligiblePlayerIds : compareEligibleHands(eligiblePlayerIds, playersById);
+    const settledPot = freezeObject({
+      ...pot,
+      winnerIds,
+      winnerReason: eligiblePlayerIds.length === 1 ? 'sole-eligible' : 'hand-comparison',
+      payouts: allocatePotPayouts(pot.amount_u, winnerIds, input.positionSnapshot),
+    } satisfies SettlementPot);
+    validatePot(settledPot);
+    pots.push(settledPot);
+  });
+
   const totalPayouts_u = pots.reduce(
     (total, pot) => pot.payouts.reduce((potTotal, payout) => addAmounts(potTotal, payout.amount_u, 'Total payouts'), total),
     0,
   );
-  if (addAmounts(totalRefunds_u, totalPots_u, 'Contribution conservation') !== totalContributions_u) {
-    throw new SettlementError('INVALID_INPUT', 'Contribution conservation failed.');
-  }
   if (totalPayouts_u !== totalPots_u) {
     throw new SettlementError('INVALID_INPUT', 'Payout conservation failed.');
   }
@@ -366,7 +415,7 @@ export function calculateSettlement(input: SettlementInput): SettlementResult {
     players.map((player) =>
       freezeObject({
         playerId: player.playerId,
-        refund_u: frozenRefunds.find((refund) => refund.playerId === player.playerId)?.amount_u ?? 0,
+        refund_u: refunds.find((refund) => refund.playerId === player.playerId)?.amount_u ?? 0,
         payout_u: pots.reduce(
           (total, pot) => addAmounts(
             total,
@@ -383,7 +432,7 @@ export function calculateSettlement(input: SettlementInput): SettlementResult {
     totalRefunds_u,
     totalPots_u,
     totalPayouts_u,
-    refunds: frozenRefunds,
+    refunds,
     pots: freezeArray(pots),
     playerTotals,
     audit: freezeObject({

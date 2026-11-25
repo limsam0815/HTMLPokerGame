@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as fc from 'fast-check';
-import { calculateSettlement, SettlementError } from '../../Src/domain/settlement';
+import { calculatePotStructure, calculateSettlement, SettlementError } from '../../Src/domain/settlement';
 import { type CardFace } from '../../Src/domain/cards';
 import { createPositionSnapshot } from '../../Src/domain/positions';
 import { SeatMap } from '../../Src/domain/seat-map';
@@ -145,6 +145,71 @@ describe(`settlement fast-check properties (seed=${PROPERTY_SEED}, runs=${PROPER
         expect(error).toBeInstanceOf(SettlementError);
         expect((error as SettlementError).code).toBe('INVALID_AMOUNT');
       }
+    }));
+  });
+});
+
+const potStructureCaseArbitrary = validCaseArbitrary().map(({ contributions, foldedFlags, allInFlags }) => {
+  const settlementInput = makeSettlement(contributions, foldedFlags, allInFlags);
+  const players = settlementInput.players.map(({ playerId, handContribution_u, status }) => ({
+    playerId,
+    handContribution_u,
+    status,
+  }));
+  return { settlementInput, structureInput: { players, positionSnapshot: settlementInput.positionSnapshot } };
+});
+
+describe(`pot structure fast-check properties (seed=${PROPERTY_SEED}, runs=${PROPERTY_RUNS})`, () => {
+  it('keeps the same structure when the input players are permuted', () => {
+    const permutedCaseArbitrary = potStructureCaseArbitrary.chain(({ structureInput }) => {
+      const playerCount = structureInput.players.length;
+      return fc.shuffledSubarray(structureInput.players, { minLength: playerCount, maxLength: playerCount })
+        .map((permutedPlayers) => ({ structureInput, permutedPlayers }));
+    });
+    verifyRuns(fc.property(permutedCaseArbitrary, ({ structureInput, permutedPlayers }) => {
+      const permutedInput = { ...structureInput, players: permutedPlayers };
+      const before = JSON.stringify(permutedInput);
+      expect(calculatePotStructure(permutedInput)).toEqual(calculatePotStructure(structureInput));
+      expect(JSON.stringify(permutedInput)).toBe(before);
+    }));
+  });
+
+  it('conserves contributions and includes only distinct non-folded contributors in each pot', () => {
+    verifyRuns(fc.property(potStructureCaseArbitrary, ({ structureInput }) => {
+      const result = calculatePotStructure(structureInput);
+      const inputTotal = structureInput.players.reduce((total, player) => total + player.handContribution_u, 0);
+      const refundTotal = result.refunds.reduce((total, refund) => total + refund.amount_u, 0);
+      const potTotal = result.pots.reduce((total, pot) => total + pot.amount_u, 0);
+      expect(result.totalContributions_u).toBe(inputTotal);
+      expect(result.totalRefunds_u).toBe(refundTotal);
+      expect(result.totalPots_u).toBe(potTotal);
+      expect(refundTotal + potTotal).toBe(inputTotal);
+
+      const playerById = new Map(structureInput.players.map((player) => [player.playerId, player] as const));
+      for (const pot of result.pots) {
+        const expectedEligibility = structureInput.positionSnapshot.clockwisePlayerIds.filter((playerId) => {
+          const player = playerById.get(playerId);
+          return player !== undefined && player.status !== 'folded' && player.handContribution_u >= pot.throughThreshold_u;
+        });
+        expect(pot.eligiblePlayerIds.length).toBeGreaterThan(0);
+        expect(new Set(pot.eligiblePlayerIds).size).toBe(pot.eligiblePlayerIds.length);
+        expect(pot.eligiblePlayerIds.every((playerId) => pot.contributorIds.includes(playerId))).toBe(true);
+        expect(pot.eligiblePlayerIds).toEqual(expectedEligibility);
+      }
+    }));
+  });
+
+  it('matches the pot and refund structure used by full settlement', () => {
+    verifyRuns(fc.property(potStructureCaseArbitrary, ({ structureInput, settlementInput }) => {
+      const structure = calculatePotStructure(structureInput);
+      const settlement = calculateSettlement(settlementInput);
+      expect(structure).toEqual({
+        totalContributions_u: settlement.totalContributions_u,
+        totalRefunds_u: settlement.totalRefunds_u,
+        totalPots_u: settlement.totalPots_u,
+        refunds: settlement.refunds,
+        pots: settlement.pots.map(({ winnerIds, winnerReason, payouts, ...pot }) => pot),
+      });
     }));
   });
 });
