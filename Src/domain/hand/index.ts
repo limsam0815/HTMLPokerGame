@@ -1,2 +1,15 @@
-export * from './HandTypes';
-export { HandState } from './HandState';
+export type {
+  BatchMode,
+  EventCursor,
+  EventMeta,
+  HandEvent,
+  HoleCards,
+  PlayerHandAccess,
+  PlayerHandView,
+  PublicActionOutcome,
+  PublicHandAccess,
+  PublicHandView,
+  ReadFailure,
+  ReadResult,
+  RevealedHoleCards,
+} from './HandTypes';

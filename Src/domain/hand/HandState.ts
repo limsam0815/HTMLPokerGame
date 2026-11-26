@@ -1,31 +1,61 @@
-import { cardKey, Deck, type Card } from '../cards';
+import { Card, Deck, cardKey, isValidRank, isValidSuit, type RandomSource } from '../cards';
 import { createPositionSnapshot, PositionSnapshot } from '../positions';
 import { SeatMap, type PlayerId } from '../seat-map';
-import {
-  HandError,
-  type HandCommand,
-  type HoleCards,
-  type PlayerHandView,
-  type PublicHandView,
-  type RevealedHoleCards,
-  type RevealHoleCardsCommand,
-  type StartHandInput,
-} from './HandTypes';
+import type { HandEventPayload, HoleCards, PlayerHandView, PublicHandView, RevealedHoleCards } from './HandTypes';
 
-interface HandSnapshot {
+export interface HandState {
   readonly deck: Deck;
-  readonly holeCards: ReadonlyMap<PlayerId, HoleCards>;
-  readonly burnCards: readonly Card[];
+  readonly holeCards: readonly RevealedHoleCards[];
+  readonly burnedCards: readonly Card[];
+  readonly dealOrder: readonly PlayerId[];
   readonly view: PublicHandView;
 }
 
+interface OpeningHandInput {
+  readonly handId: string;
+  readonly seatMap: SeatMap;
+  readonly positionSnapshot: PositionSnapshot;
+  readonly randomSource: RandomSource;
+}
+
+export type HandErrorCode =
+  | 'INVALID_HAND_ID'
+  | 'POSITION_MISMATCH'
+  | 'INVALID_STREET'
+  | 'INVALID_BOARD'
+  | 'INSUFFICIENT_CARDS'
+  | 'DUPLICATE_CARD'
+  | 'INVALID_CARD_STATE'
+  | 'UNKNOWN_PLAYER'
+  | 'INVALID_ELIGIBILITY';
+
+export class HandError extends Error {
+  public constructor(public readonly code: HandErrorCode, message: string) {
+    super(message);
+    this.name = 'HandError';
+  }
+}
+
 const streetDeals = {
-  flop: { previousStreet: 'preflop', boardCount: 0, burnCount: 0, drawCount: 3 },
-  turn: { previousStreet: 'flop', boardCount: 3, burnCount: 1, drawCount: 1 },
-  river: { previousStreet: 'turn', boardCount: 4, burnCount: 2, drawCount: 1 },
+  flop: { previousStreet: 'preflop', drawCount: 3 },
+  turn: { previousStreet: 'flop', drawCount: 1 },
+  river: { previousStreet: 'turn', drawCount: 1 },
 } as const;
 
-const handConstructorKey = Symbol('HandState constructor');
+const streetCounts = {
+  preflop: { board: 0, burns: 0 },
+  flop: { board: 3, burns: 1 },
+  turn: { board: 4, burns: 2 },
+  river: { board: 5, burns: 3 },
+} as const;
+
+export type DealStreet = keyof typeof streetDeals;
+
+function hasFrozenShape(actual: object, expected: object): boolean {
+  const expectedKeys = Reflect.ownKeys(expected);
+  return Object.isFrozen(actual) && Reflect.ownKeys(actual).length === expectedKeys.length &&
+    expectedKeys.every((key) => Object.hasOwn(actual, key));
+}
 
 function validatePositionSnapshot(seatMap: SeatMap, snapshot: PositionSnapshot): void {
   if (!(seatMap instanceof SeatMap) || !(snapshot instanceof PositionSnapshot) ||
@@ -34,19 +64,22 @@ function validatePositionSnapshot(seatMap: SeatMap, snapshot: PositionSnapshot):
   }
 
   const expected = createPositionSnapshot(seatMap, snapshot.buttonPlayerId);
-  const matches = snapshot.seatMapVersion === expected.seatMapVersion &&
+  const matches = hasFrozenShape(snapshot, expected) &&
+    snapshot.seatMapVersion === expected.seatMapVersion &&
     snapshot.buttonSeatId === expected.buttonSeatId &&
     snapshot.participantCount === expected.participantCount &&
     snapshot.preflopFirstActor === expected.preflopFirstActor &&
     snapshot.postflopFirstActor === expected.postflopFirstActor &&
-    snapshot.clockwisePlayerIds.length === expected.participantCount &&
+    hasFrozenShape(snapshot.clockwisePlayerIds, expected.clockwisePlayerIds) &&
     expected.clockwisePlayerIds.every((id, index) => id === snapshot.clockwisePlayerIds[index]) &&
+    hasFrozenShape(snapshot.assignments, expected.assignments) &&
     expected.assignments.every((assignment, index) => {
       const actual = snapshot.assignments[index];
-      return actual !== undefined && actual.playerId === assignment.playerId && actual.physicalSeatId === assignment.physicalSeatId &&
+      return actual !== undefined && hasFrozenShape(actual, assignment) &&
+        actual.playerId === assignment.playerId && actual.physicalSeatId === assignment.physicalSeatId &&
         actual.displayLabel === assignment.displayLabel && actual.isButton === assignment.isButton &&
         actual.isSmallBlind === assignment.isSmallBlind && actual.isBigBlind === assignment.isBigBlind &&
-        actual.positions.length === assignment.positions.length &&
+        hasFrozenShape(actual.positions, assignment.positions) &&
         assignment.positions.every((position, offset) => position === actual.positions[offset]);
     });
   if (!matches) {
@@ -65,181 +98,138 @@ function drawCards(deck: Deck, count: number) {
   return result;
 }
 
-function validateCardInventory(state: HandSnapshot): void {
-  const cards = [
-    ...state.deck.cards,
-    ...Array.from(state.holeCards.values()).flat(),
-    ...state.burnCards,
-    ...state.view.communityCards,
-  ];
-  if (new Set(cards.map(cardKey)).size !== cards.length) {
-    throw new HandError('DUPLICATE_CARD', 'The hand contains a duplicate card face.');
-  }
-  if (cards.length !== 52) {
-    throw new HandError('INVALID_CARD_STATE', 'The hand must account for all 52 cards.');
+function validateBoard(state: HandState): void {
+  const counts = streetCounts[state.view.street];
+  if (state.view.communityCards.length !== counts.board || state.burnedCards.length !== counts.burns) {
+    throw new HandError('INVALID_BOARD', 'The board and burn counts do not match the street.');
   }
 }
 
-/** The owner stays with the hand coordinator, which supplies read-only views to consumers. */
-export class HandState {
-  #current: HandSnapshot;
-
-  private constructor(buildKey: symbol, snapshot: HandSnapshot) {
-    if (buildKey !== handConstructorKey) throw new TypeError('Use HandState.start() to open a hand.');
-    this.#current = snapshot;
-    Object.freeze(this);
+function validateCardInventory(state: HandState): void {
+  validateBoard(state);
+  const { deck, holeCards, view, burnedCards } = state;
+  if (holeCards.length !== view.participantIds.length ||
+      holeCards.some(({ playerId, cards }, index) => playerId !== state.dealOrder[index] || cards.length !== 2) ||
+      !(deck instanceof Deck) || !Object.isFrozen(deck) || !Object.isFrozen(deck.cards) ||
+      deck.cards.length !== 52 - 2 * holeCards.length - burnedCards.length - view.communityCards.length) {
+    throw new HandError('INVALID_CARD_STATE', 'The hand has an invalid card inventory.');
+  }
+  const cards = [...deck.cards, ...holeCards.flatMap(({ cards }) => cards), ...burnedCards, ...view.communityCards];
+  if (cards.some((card) => !(card instanceof Card) || !Object.isFrozen(card) ||
+      !isValidRank(card.rank) || !isValidSuit(card.suit) || card.id !== cardKey(card))) {
+    throw new HandError('INVALID_CARD_STATE', 'The hand contains an invalid standard card face.');
+  }
+  if (new Set(cards.map(cardKey)).size !== cards.length) {
+    throw new HandError('DUPLICATE_CARD', 'The hand contains a duplicate card face.');
   }
 
-  /** Opens the dealt preflop state after the coordinator has committed the blinds. */
-  public static start({ handId, seatMap, positionSnapshot, randomSource }: StartHandInput): HandState {
-    if (typeof handId !== 'string' || handId.trim() === '') {
-      throw new HandError('INVALID_HAND_ID', 'A non-empty hand ID is required.');
-    }
-    validatePositionSnapshot(seatMap, positionSnapshot);
-    const participantIds = positionSnapshot.clockwisePlayerIds;
-    const count = participantIds.length;
-    const { drawn, deck } = drawCards(Deck.standard().shuffle(randomSource), 2 * count);
-    const holeCards = new Map<PlayerId, HoleCards>();
-    // D01 §2.2: each round starts left of BTN (SB at 3–9 seats, BB heads-up).
-    const dealOrder = [...participantIds.slice(1), positionSnapshot.buttonPlayerId];
-    dealOrder.forEach((id, index) => {
-      holeCards.set(id, Object.freeze([drawn[index], drawn[index + count]]));
-    });
-
-    const snapshot = Object.freeze({
-      deck,
-      holeCards,
-      burnCards: Object.freeze([]),
-      view: Object.freeze({
-        handId,
-        revision: 0,
-        street: 'preflop',
-        positionSnapshot,
-        participantIds,
-        communityCards: Object.freeze([]),
-        revealedPlayerIds: Object.freeze([]),
-        revealedHoleCards: Object.freeze([]),
-      } satisfies PublicHandView),
-    });
-    validateCardInventory(snapshot);
-    return new HandState(handConstructorKey, snapshot);
+  const reveals = view.revealedHoleCards;
+  if (view.revealedPlayerIds.length !== reveals.length || reveals.some((entry, index) =>
+    entry.playerId !== view.revealedPlayerIds[index] || !holeCards.includes(entry)) ||
+    new Set(view.revealedPlayerIds).size !== reveals.length) {
+    throw new HandError('INVALID_ELIGIBILITY', 'The public reveal does not match the hand inventory.');
   }
+}
 
-  public get handId(): string { return this.#current.view.handId; }
-  public get revision(): number { return this.#current.view.revision; }
-  public get street(): PublicHandView['street'] { return this.#current.view.street; }
-  public get positionSnapshot(): PositionSnapshot { return this.#current.view.positionSnapshot; }
-  public get participantIds(): readonly PlayerId[] { return this.#current.view.participantIds; }
-  public get remainingCardCount(): number { return this.#current.deck.remainingCount; }
-
-  public publicView(): PublicHandView {
-    return this.#current.view;
+export function prepareOpeningHand({ handId, seatMap, positionSnapshot, randomSource }: OpeningHandInput): HandState {
+  if (typeof handId !== 'string' || handId.trim() === '') {
+    throw new HandError('INVALID_HAND_ID', 'A non-empty hand ID is required.');
   }
+  validatePositionSnapshot(seatMap, positionSnapshot);
+  const participantIds = positionSnapshot.clockwisePlayerIds;
+  const count = participantIds.length;
+  const { drawn, deck } = drawCards(Deck.standard().shuffle(randomSource), 2 * count);
+  // Each round starts left of the button, which is the big blind heads-up.
+  const dealOrder = Object.freeze([...participantIds.slice(1), positionSnapshot.buttonPlayerId]);
+  const holeCards = Object.freeze(dealOrder.map((playerId, index) => Object.freeze({
+    playerId,
+    cards: Object.freeze([drawn[index], drawn[index + count]] satisfies HoleCards),
+  })));
+  const hand = Object.freeze({
+    deck,
+    holeCards,
+    dealOrder,
+    burnedCards: Object.freeze([]),
+    view: Object.freeze({
+      handId,
+      revision: 0,
+      street: 'preflop',
+      positionSnapshot,
+      participantIds,
+      communityCards: Object.freeze([]),
+      revealedPlayerIds: Object.freeze([]),
+      revealedHoleCards: Object.freeze([]),
+    } satisfies PublicHandView),
+  });
+  validateCardInventory(hand);
+  return hand;
+}
 
-  /** The coordinator selects the authenticated viewer before handing off the projection. */
-  public playerViewFor(viewerId: PlayerId): PlayerHandView {
-    return Object.freeze({ ...this.#current.view, viewerId, ownHoleCards: this.#holeCardsFor(viewerId) });
+export function readPlayerHand(hand: HandState, playerId: PlayerId): PlayerHandView {
+  const entry = hand.holeCards.find((candidate) => candidate.playerId === playerId);
+  if (!entry) throw new HandError('UNKNOWN_PLAYER', 'The player is outside the current hand.');
+  return Object.freeze({ ...hand.view, viewerId: playerId, ownHoleCards: entry.cards });
+}
+
+export function prepareStreetDeal(base: HandState, target: DealStreet): {
+  readonly hand: HandState;
+  readonly event: Extract<HandEventPayload, { type: 'StreetDealt' }>;
+} {
+  const step = streetDeals[target];
+  if (!step || base.view.street !== step.previousStreet) {
+    throw new HandError('INVALID_STREET', 'The target is not the next street.');
   }
+  validateBoard(base);
+  const { deck, drawn: [burn, ...communityCards] } = drawCards(base.deck, 1 + step.drawCount);
+  const hand = Object.freeze({
+    ...base,
+    deck,
+    burnedCards: Object.freeze([...base.burnedCards, burn]),
+    view: Object.freeze({
+      ...base.view,
+      street: target,
+      communityCards: Object.freeze([...base.view.communityCards, ...communityCards]),
+    }),
+  });
+  validateCardInventory(hand);
+  const event = Object.freeze({ type: 'StreetDealt' as const, street: target, cards: Object.freeze(communityCards) });
+  return Object.freeze({ hand, event });
+}
 
-  public dealFlop(command: HandCommand): PublicHandView { return this.#dealStreet(command, 'flop'); }
-  public dealTurn(command: HandCommand): PublicHandView { return this.#dealStreet(command, 'turn'); }
-  public dealRiver(command: HandCommand): PublicHandView { return this.#dealStreet(command, 'river'); }
-
-  #dealStreet(command: HandCommand, target: keyof typeof streetDeals): PublicHandView {
-    this.#validateCommand(command);
-    const current = this.#current;
-    const step = streetDeals[target];
-    if (current.view.street !== step.previousStreet) {
-      throw new HandError('INVALID_STREET', `Cannot deal ${target} from ${current.view.street}.`);
-    }
-    if (current.view.communityCards.length !== step.boardCount || current.burnCards.length !== step.burnCount) {
-      throw new HandError('INVALID_BOARD', 'The current board and burn counts do not match the street.');
-    }
-
-    const { deck, drawn: [burn, ...communityCards] } = drawCards(current.deck, 1 + step.drawCount);
-    const next = Object.freeze({
-      ...current,
-      deck,
-      burnCards: Object.freeze([...current.burnCards, burn]),
-      view: Object.freeze({
-        ...current.view,
-        revision: current.view.revision + 1,
-        street: target,
-        communityCards: Object.freeze([...current.view.communityCards, ...communityCards]),
-      }),
-    });
-    validateCardInventory(next);
-    this.#current = next;
-    return next.view;
+export function prepareHoleReveal(base: HandState, eligible: readonly PlayerId[]): {
+  readonly hand: HandState;
+  readonly event: Extract<HandEventPayload, { type: 'HoleCardsRevealed' }>;
+} {
+  if (base.view.revealedPlayerIds.length || eligible.length < 2 || new Set(eligible).size !== eligible.length) {
+    throw new HandError('INVALID_ELIGIBILITY', 'A contested hand must reveal its eligible players exactly once.');
   }
+  const reveals = Object.freeze(eligible.map((playerId) => {
+    const entry = base.holeCards.find((candidate) => candidate.playerId === playerId);
+    if (!entry || entry.cards.length !== 2) {
+      throw new HandError('INVALID_ELIGIBILITY', 'A reveal cannot include a player without two hole cards.');
+    }
+    return entry;
+  }));
+  const event = Object.freeze({ type: 'HoleCardsRevealed' as const, reveals });
+  const hand = Object.freeze({
+    ...base,
+    view: Object.freeze({
+      ...base.view,
+      revealedPlayerIds: Object.freeze(reveals.map(({ playerId }) => playerId)),
+      revealedHoleCards: reveals,
+    }),
+  });
+  return Object.freeze({ hand, event });
+}
 
-  public revealHoleCards(command: RevealHoleCardsCommand): readonly RevealedHoleCards[] {
-    this.#validateCommand(command);
-    const { playerIds, eligiblePlayerIds, bettingState } = command;
-    if (bettingState?.handId !== this.handId || bettingState.positionSnapshot !== this.positionSnapshot ||
-        bettingState.street !== this.street || bettingState.roundStatus !== 'complete') {
-      throw new HandError('INVALID_REVEAL', 'A completed betting state for this hand, street and position snapshot is required.');
-    }
-    if (bettingState.endReason !== 'no-further-betting-possible' &&
-        !(this.street === 'river' && bettingState.endReason === 'actions-complete')) {
-      throw new HandError('INVALID_REVEAL', 'Revealing requires a betting result for runout or river showdown.');
-    }
-
-    const players = bettingState.players;
-    if (!Array.isArray(players) || players.length !== this.participantIds.length) {
-      throw new HandError('INVALID_REVEAL', 'Betting statuses must account for every hand participant once.');
-    }
-    const statuses = new Map(players.filter(Boolean).map((player) => [player.playerId, player.status]));
-    if (this.participantIds.some((id) => {
-      const status = statuses.get(id);
-      return status !== 'active' && status !== 'all-in' && status !== 'folded';
-    })) {
-      throw new HandError('INVALID_REVEAL', 'Betting statuses must account for every hand participant once.');
-    }
-    this.#validatePlayerList(eligiblePlayerIds);
-    this.#validatePlayerList(playerIds);
-    const eligible = new Set(eligiblePlayerIds);
-    if (this.participantIds.filter((id) => statuses.get(id) !== 'folded').length < 2 ||
-        eligiblePlayerIds.some((id) => statuses.get(id) === 'folded') ||
-        playerIds.some((id) => !eligible.has(id))) {
-      throw new HandError('INVALID_REVEAL', 'Only authorized participants in a contested hand may reveal hole cards.');
-    }
-
-    const current = this.#current;
-    const revealed = new Set(current.view.revealedPlayerIds);
-    if (playerIds.some((id) => revealed.has(id))) {
-      throw new HandError('ALREADY_REVEALED', 'The reveal request includes a player whose cards are already public.');
-    }
-    const newReveals = playerIds.map((id) => Object.freeze({ playerId: id, cards: this.#holeCardsFor(id) }));
-    const view = Object.freeze({
-      ...current.view,
-      revision: current.view.revision + 1,
-      revealedPlayerIds: Object.freeze([...current.view.revealedPlayerIds, ...playerIds]),
-      revealedHoleCards: Object.freeze([...current.view.revealedHoleCards, ...newReveals]),
-    });
-    this.#current = Object.freeze({ ...current, view });
-    return view.revealedHoleCards;
+export function finalizeHandCandidate(base: HandState, hand: HandState): HandState {
+  if (hand === base || hand.view.handId !== base.view.handId || hand.view.revision !== base.view.revision ||
+      hand.view.positionSnapshot !== base.view.positionSnapshot || hand.view.participantIds !== base.view.participantIds ||
+      hand.holeCards !== base.holeCards || hand.dealOrder !== base.dealOrder ||
+      !base.view.communityCards.every((card, index) => card === hand.view.communityCards[index]) ||
+      !base.burnedCards.every((card, index) => card === hand.burnedCards[index])) {
+    throw new HandError('INVALID_CARD_STATE', 'The candidate must preserve the previously dealt cards and hand identity.');
   }
-
-  #validateCommand(command: HandCommand): void {
-    if (command?.handId !== this.handId) {
-      throw new HandError('HAND_MISMATCH', 'The command does not target the current hand.');
-    }
-    if (command.expectedRevision !== this.revision) {
-      throw new HandError('STALE_STATE', 'The hand revision has changed.');
-    }
-  }
-
-  #validatePlayerList(playerIds: readonly PlayerId[]): void {
-    if (!Array.isArray(playerIds) || playerIds.length === 0 || new Set(playerIds).size !== playerIds.length) {
-      throw new HandError('INVALID_REVEAL', 'Reveal and eligibility lists must contain distinct players.');
-    }
-    for (const id of playerIds) this.#holeCardsFor(id);
-  }
-
-  #holeCardsFor(playerId: PlayerId): HoleCards {
-    const cards = this.#current.holeCards.get(playerId);
-    if (!cards) throw new HandError('UNKNOWN_PLAYER', 'The player is outside the current hand.');
-    return cards;
-  }
+  validateCardInventory(hand);
+  return Object.freeze({ ...hand, view: Object.freeze({ ...hand.view, revision: base.view.revision + 1 }) });
 }

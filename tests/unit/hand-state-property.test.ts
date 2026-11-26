@@ -1,7 +1,9 @@
 import * as fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 import { Deck, type DrawResult, type RandomSource } from '../../Src/domain/cards';
-import { HandState } from '../../Src/domain/hand';
+import {
+  finalizeHandCandidate, prepareHoleReveal, prepareOpeningHand, prepareStreetDeal, readPlayerHand, type HandState,
+} from '../../Src/domain/hand/HandState';
 import { createPositionSnapshot } from '../../Src/domain/positions';
 import { SeatMap } from '../../Src/domain/seat-map';
 
@@ -21,9 +23,9 @@ const table: fc.Arbitrary<Table> = fc.record({
 });
 
 const streets = [
-  { street: 'flop', method: 'dealFlop', boardCount: 3, cardsConsumed: 4 },
-  { street: 'turn', method: 'dealTurn', boardCount: 4, cardsConsumed: 6 },
-  { street: 'river', method: 'dealRiver', boardCount: 5, cardsConsumed: 8 },
+  { street: 'flop', boardCount: 3, cardsConsumed: 4 },
+  { street: 'turn', boardCount: 4, cardsConsumed: 6 },
+  { street: 'river', boardCount: 5, cardsConsumed: 8 },
 ] as const;
 
 function verifyRuns(property: fc.IProperty<unknown[]>): void {
@@ -53,7 +55,7 @@ function startHand({ playerCount, buttonIndex, shuffleSeed }: Table): HandState 
   ]);
   const button = seatMap.assignments[buttonIndex % playerCount].playerId;
   const positionSnapshot = createPositionSnapshot(seatMap, button);
-  return HandState.start({
+  return prepareOpeningHand({
     handId: 'property-hand',
     seatMap,
     positionSnapshot,
@@ -61,15 +63,12 @@ function startHand({ playerCount, buttonIndex, shuffleSeed }: Table): HandState 
   });
 }
 
-function command(hand: HandState) {
-  return { handId: hand.handId, expectedRevision: hand.revision };
-}
-
 function observeHand(hand: HandState) {
   return {
-    publicView: hand.publicView(),
-    remainingCardCount: hand.remainingCardCount,
-    playerViews: hand.participantIds.map((playerId) => hand.playerViewFor(playerId)),
+    publicView: hand.view,
+    remaining: hand.deck.cards,
+    burned: hand.burnedCards,
+    playerViews: hand.view.participantIds.map((playerId) => readPlayerHand(hand, playerId)),
   };
 }
 
@@ -80,19 +79,19 @@ describe(`hand state fast-check properties (seed ${PROPERTY_SEED}, ${PROPERTY_RU
       const { playerCount, shuffleSeed } = settings;
       playerCounts.add(playerCount);
       const hand = startHand(settings);
-      const clockwiseFromButton = hand.positionSnapshot.clockwisePlayerIds;
+      const clockwiseFromButton = hand.view.positionSnapshot.clockwisePlayerIds;
       const dealOrder = [...clockwiseFromButton.slice(1), clockwiseFromButton[0]];
-      const firstSeat = hand.positionSnapshot.positionForPlayer(dealOrder[0]);
+      const firstSeat = hand.view.positionSnapshot.positionForPlayer(dealOrder[0]);
       const shuffled = Deck.standard().shuffle(seededRandom(shuffleSeed));
 
-      expect(hand.street).toBe('preflop');
-      expect(hand.revision).toBe(0);
-      expect(hand.participantIds).toHaveLength(playerCount);
-      expect(new Set(hand.participantIds)).toEqual(new Set(dealOrder));
+      expect(hand.view.street).toBe('preflop');
+      expect(hand.view.revision).toBe(0);
+      expect(hand.view.participantIds).toHaveLength(playerCount);
+      expect(new Set(hand.view.participantIds)).toEqual(new Set(dealOrder));
       expect(firstSeat.displayLabel).toBe(playerCount === 2 ? 'BB' : 'SB');
-      expect(hand.remainingCardCount).toBe(52 - playerCount * 2);
+      expect(hand.deck.remainingCount).toBe(52 - playerCount * 2);
       for (const [index, playerId] of dealOrder.entries()) {
-        expect(hand.playerViewFor(playerId).ownHoleCards).toEqual([
+        expect(readPlayerHand(hand, playerId).ownHoleCards).toEqual([
           shuffled.cards[index],
           shuffled.cards[index + playerCount],
         ]);
@@ -105,12 +104,12 @@ describe(`hand state fast-check properties (seed ${PROPERTY_SEED}, ${PROPERTY_RU
     verifyRuns(fc.property(table, (settings) => {
       const draw = vi.spyOn(Deck.prototype, 'draw');
       try {
-        const hand = startHand(settings);
-        for (const { street, method, boardCount, cardsConsumed } of streets) {
-          const view = hand[method](command(hand));
-          expect(view.street).toBe(street);
-          expect(view.communityCards).toHaveLength(boardCount);
-          expect(hand.remainingCardCount).toBe(52 - settings.playerCount * 2 - cardsConsumed);
+        let hand = startHand(settings);
+        for (const { street, boardCount, cardsConsumed } of streets) {
+          hand = finalizeHandCandidate(hand, prepareStreetDeal(hand, street).hand);
+          expect(hand.view.street).toBe(street);
+          expect(hand.view.communityCards).toHaveLength(boardCount);
+          expect(hand.deck.remainingCount).toBe(52 - settings.playerCount * 2 - cardsConsumed);
         }
 
         const draws = draw.mock.results.map((result) => {
@@ -121,11 +120,11 @@ describe(`hand state fast-check properties (seed ${PROPERTY_SEED}, ${PROPERTY_RU
         const holeCardCount = settings.playerCount * 2;
         expect(drawn).toHaveLength(holeCardCount + 8);
         const remaining = draws[draws.length - 1].deck.cards;
-        expect(remaining).toHaveLength(hand.remainingCardCount);
+        expect(remaining).toBe(hand.deck.cards);
 
-        const holes = hand.participantIds.flatMap((playerId) => hand.playerViewFor(playerId).ownHoleCards);
+        const holes = hand.view.participantIds.flatMap((playerId) => readPlayerHand(hand, playerId).ownHoleCards);
         const [flopBurn, flopFirst, flopSecond, flopThird, turnBurn, turn, riverBurn, river] = drawn.slice(holeCardCount);
-        const board = hand.publicView().communityCards;
+        const board = hand.view.communityCards;
         expect(board).toEqual([flopFirst, flopSecond, flopThird, turn, river]);
         expect(holes.map((card) => card.id).sort()).toEqual(drawn.slice(0, holeCardCount).map((card) => card.id).sort());
 
@@ -138,32 +137,79 @@ describe(`hand state fast-check properties (seed ${PROPERTY_SEED}, ${PROPERTY_RU
     }));
   });
 
-  it('rejects every illegal street, wrong hand and stale revision atomically before each valid transition', () => {
+  it('rejects every illegal street without changing the baseline before each valid transition', () => {
     verifyRuns(fc.property(table, (settings) => {
-      const hand = startHand(settings);
-      const reference = startHand(settings);
+      let hand = startHand(settings);
+      let reference = startHand(settings);
       for (let index = 0; index <= streets.length; index += 1) {
         const next = streets[index];
-        const current = command(hand);
-        for (const { method } of streets) {
-          if (method !== next?.method) {
-            expect(() => hand[method](current)).toThrow();
+        for (const { street } of streets) {
+          if (street !== next?.street) {
+            expect(() => prepareStreetDeal(hand, street)).toThrow(expect.objectContaining({ code: 'INVALID_STREET' }));
             expect(observeHand(hand)).toEqual(observeHand(reference));
           }
         }
         if (next) {
-          expect(() => hand[next.method]({ ...current, expectedRevision: current.expectedRevision - 1 })).toThrow();
-          expect(observeHand(hand)).toEqual(observeHand(reference));
-          expect(() => hand[next.method]({ ...current, handId: 'different-hand' })).toThrow();
-          expect(observeHand(hand)).toEqual(observeHand(reference));
-
-          const view = hand[next.method](current);
-          expect(view).toEqual(reference[next.method](command(reference)));
-          expect(view.street).toBe(next.street);
-          expect(view.revision).toBe(current.expectedRevision + 1);
+          const base = hand;
+          hand = finalizeHandCandidate(base, prepareStreetDeal(base, next.street).hand);
+          expect(observeHand(base)).toEqual(observeHand(reference));
+          reference = finalizeHandCandidate(reference, prepareStreetDeal(reference, next.street).hand);
+          expect(hand.view.street).toBe(next.street);
+          expect(hand.view.revision).toBe(base.view.revision + 1);
           expect(observeHand(hand)).toEqual(observeHand(reference));
         }
       }
     }));
+  });
+
+  it('C07: composes runouts across every starting street without mutating a failed candidate base', () => {
+    const scenario = fc.record({
+      settings: table,
+      startingIndex: fc.integer({ min: 0, max: 2 }),
+      failureOffset: fc.integer({ min: 0, max: 2 }),
+    });
+    const covered = new Set<string>();
+    verifyRuns(fc.property(scenario, ({ settings, startingIndex, failureOffset }) => {
+      const plan = streets.slice(startingIndex);
+      const failureIndex = failureOffset % plan.length;
+      covered.add(`${startingIndex}:${failureIndex}`);
+      let base = startHand(settings);
+      for (const { street } of streets.slice(0, startingIndex)) {
+        base = finalizeHandCandidate(base, prepareStreetDeal(base, street).hand);
+      }
+      const original = observeHand(base);
+      const openingOrder = Deck.standard().shuffle(seededRandom(settings.shuffleSeed)).cards;
+      const dealOffset = settings.playerCount * 2;
+      const eligible = base.view.participantIds;
+      const revealed = prepareHoleReveal(base, eligible);
+      let candidate = revealed.hand;
+
+      for (const { street } of plan.slice(0, failureIndex)) {
+        candidate = prepareStreetDeal(candidate, street).hand;
+      }
+      const draw = vi.spyOn(Deck.prototype, 'draw').mockImplementationOnce(() => { throw new Error('draw fault'); });
+      try {
+        expect(() => prepareStreetDeal(candidate, plan[failureIndex].street)).toThrow();
+      } finally {
+        draw.mockRestore();
+      }
+      expect(observeHand(base)).toEqual(original);
+      expect(base.deck.cards).toEqual(openingOrder.slice(dealOffset + (startingIndex ? streets[startingIndex - 1].cardsConsumed : 0)));
+
+      candidate = revealed.hand;
+      for (const { street } of plan) candidate = prepareStreetDeal(candidate, street).hand;
+      const result = finalizeHandCandidate(base, candidate);
+      expect(result.view.communityCards).toEqual([
+        ...openingOrder.slice(dealOffset + 1, dealOffset + 4),
+        openingOrder[dealOffset + 5],
+        openingOrder[dealOffset + 7],
+      ]);
+      expect(result.burnedCards).toEqual([openingOrder[dealOffset], openingOrder[dealOffset + 4], openingOrder[dealOffset + 6]]);
+      expect(result.deck.cards).toEqual(openingOrder.slice(dealOffset + 8));
+      expect(result.view.revision).toBe(base.view.revision + 1);
+      expect(result.view.revealedPlayerIds).toEqual(eligible);
+      expect(observeHand(base)).toEqual(original);
+    }));
+    expect([...covered].sort()).toEqual(['0:0', '0:1', '0:2', '1:0', '1:1', '2:0']);
   });
 });
