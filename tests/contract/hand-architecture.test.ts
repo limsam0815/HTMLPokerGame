@@ -20,6 +20,8 @@ const publicBarrel = `${handDirectory}index.ts`;
 const handTypes = `${handDirectory}handtypes.ts`;
 const handState = `${handDirectory}handstate.ts`;
 const handSession = `${handDirectory}handsession.ts`;
+const handCoordinator = `${handDirectory}handflowcoordinator.ts`;
+const workerBridge = `${handDirectory}handworkerbridge.ts`;
 const handTestDirectory = 'tests/';
 const internalCoreTests = new Set([
   'tests/unit/hand-state.test.ts',
@@ -29,6 +31,10 @@ const trustedFactoryTests = new Set([
   ...internalCoreTests,
   'tests/contract/hand-d01-contract.test.ts',
   'tests/contract/hand-architecture.test.ts',
+]);
+const trustedCoordinatorTests = new Set([
+  'tests/fixtures/hand-flow-fixture.ts',
+  'tests/e2e/hand-flow-worker.spec.ts',
 ]);
 
 function key(file: string): string {
@@ -128,9 +134,11 @@ function checkBarrel(program: ESTree.Program): string[] {
 
 function allowedEdge(from: string, to: string, production: boolean): boolean {
   if (production && to.startsWith(handTestDirectory)) return false;
-  if (to === handTypes) return [publicBarrel, handState, handSession].includes(from);
+  if (to === handTypes) return [publicBarrel, handState, handSession, handCoordinator, workerBridge,
+    'tests/unit/hand-worker-bridge.test.ts'].includes(from);
   if (to === handState) return from === handSession || (!production && internalCoreTests.has(from));
-  if (to === handSession) return !production && trustedFactoryTests.has(from);
+  if (to === handSession) return from === handCoordinator || (!production && trustedFactoryTests.has(from));
+  if (to === handCoordinator) return !production && trustedCoordinatorTests.has(from);
   return true;
 }
 
@@ -142,6 +150,31 @@ function parse(file: string, source: string): ESTree.Program {
   const result = parseSync(file, source);
   if (result.errors.length > 0) throw new Error(`${key(file)}: ${result.errors.map(({ message }) => message).join('\n')}`);
   return result.program;
+}
+
+function interfaceMethodProperties(program: ESTree.Program, interfaceName: string, methodName: string) {
+  const declaration = program.body.find((statement) => statement.type === 'ExportNamedDeclaration' &&
+    statement.declaration?.type === 'TSInterfaceDeclaration' && statement.declaration.id.name === interfaceName);
+  if (declaration?.type !== 'ExportNamedDeclaration' || declaration.declaration?.type !== 'TSInterfaceDeclaration') {
+    throw new Error(`Missing interface ${interfaceName}.`);
+  }
+  const method = declaration.declaration.body.body.find((member) => member.type === 'TSMethodSignature' &&
+    name(member.key) === methodName);
+  if (method?.type !== 'TSMethodSignature' || method.returnType === null) {
+    throw new Error(`Missing ${interfaceName}.${methodName} method signature.`);
+  }
+  const returnType = method.returnType.typeAnnotation;
+  const typeLiteral = returnType.type === 'TSTypeLiteral' ? returnType
+    : returnType.type === 'TSUnionType' ? returnType.types.find((type): type is ESTree.TSTypeLiteral => type.type === 'TSTypeLiteral')
+      : undefined;
+  if (typeLiteral === undefined) throw new Error(`${interfaceName}.${methodName} must return an access object.`);
+  return typeLiteral.members.map((member) => {
+    if (member.type !== 'TSPropertySignature' || member.typeAnnotation?.typeAnnotation.type !== 'TSTypeReference' ||
+        member.typeAnnotation.typeAnnotation.typeName.type !== 'Identifier') {
+      throw new Error(`${interfaceName}.${methodName} returned a non-interface property.`);
+    }
+    return [name(member.key), member.typeAnnotation.typeAnnotation.typeName.name] as const;
+  });
 }
 
 function htmlDependencies(file: string, source: string): Dependency[] {
@@ -248,6 +281,7 @@ describe('A06 hand architecture import and export boundaries', () => {
   beforeAll(async () => {
     vite = await createServer({
       root,
+      cacheDir: 'node_modules/.vite-hand-architecture',
       server: { middlewareMode: true, watch: null, ws: false },
       optimizeDeps: { noDiscovery: true, include: [] },
       resolve: { alias: { '@r01-probe': resolve(root, 'Src') } },
@@ -310,17 +344,49 @@ describe('A06 hand architecture import and export boundaries', () => {
   it('blocks transitive barrels, non-approved coordinator imports, and production use of test helpers', async () => {
     const fixtures = new Map([
       ['probe.html', '<script type="module" src="/Src/probe.ts"></script>'],
-      ['src/probe.ts', "export * from '/shared/bridge.ts'; import '../tests/fixture.ts';"],
+      ['src/probe.ts', "export * from '/shared/bridge.ts'; import '../tests/fixture.ts'; import './domain/hand/HandFlowCoordinator.ts';"],
       ['shared/bridge.ts', "export { createHandSessionFactory as bootstrap } from '/Src/domain/hand/HandSession.ts';"],
       ['tests/fixture.ts', "export { createHandSessionFactory } from '/Src/domain/hand/HandSession.ts';"],
       ['src/domain/hand/handflowcoordinator.ts', "import './HandSession';"],
     ]);
-    expect(await auditGraph(vite, true, ['probe.html', 'Src/domain/hand/HandFlowCoordinator.ts'], fixtures)).toEqual([
-      `src/domain/hand/handflowcoordinator.ts -> ${handSession}`,
+    const productionViolations = await auditGraph(vite, true,
+      ['probe.html', 'Src/domain/hand/HandFlowCoordinator.ts'], fixtures);
+    expect(productionViolations).toEqual(expect.arrayContaining([
       'src/probe.ts -> tests/fixture.ts',
+      `src/probe.ts -> ${handCoordinator}`,
       `shared/bridge.ts -> ${handSession}`,
-    ]);
+    ]));
+    expect(productionViolations).not.toContain(`src/domain/hand/handflowcoordinator.ts -> ${handSession}`);
+    expect(await auditGraph(vite, true, ['Src/domain/hand/HandWorkerBridge.ts'])).toEqual([]);
     expect(await auditGraph(vite, false, ['tests/fixture.ts'], fixtures)).toEqual([`tests/fixture.ts -> ${handSession}`]);
+  });
+
+  it('keeps HandSession behind the coordinator and keeps the Worker bridge authority-free', async () => {
+    const fixtures = new Map([
+      ['app.html', '<script type="module" src="/Src/app/App.tsx"></script>'],
+      ['src/app/app.tsx', "import './table.ts';"],
+      ['src/app/table.ts', "import '/Src/domain/hand/HandFlowCoordinator.ts';"],
+      ['src/workers/ai.ts', "import '/Src/domain/hand/HandFlowCoordinator.ts';"],
+      ['src/domain/hand/handflowcoordinator.ts', "import './HandSession'; import './HandWorkerBridge';"],
+    ]);
+    const violations = await auditGraph(vite, true,
+      ['app.html', 'src/workers/ai.ts', 'Src/domain/hand/HandFlowCoordinator.ts'], fixtures);
+    expect(violations).toEqual(expect.arrayContaining([
+      `src/app/table.ts -> ${handCoordinator}`,
+      `src/workers/ai.ts -> ${handCoordinator}`,
+    ]));
+    expect(violations).not.toContain(`src/domain/hand/handflowcoordinator.ts -> ${handSession}`);
+    expect(await auditGraph(vite, true, ['Src/domain/hand/HandWorkerBridge.ts'])).toEqual([]);
+    const forgedBridge = new Map([['src/domain/hand/handworkerbridge.ts', "import './HandSession';"]]);
+    expect(await auditGraph(vite, true, ['Src/domain/hand/HandWorkerBridge.ts'], forgedBridge))
+      .toContain(`src/domain/hand/handworkerbridge.ts -> ${handSession}`);
+  });
+
+  it('gives UI access only to the public hand and the routed human hand capability', () => {
+    const coordinator = parse('Src/domain/hand/HandFlowCoordinator.ts',
+      readFileSync(resolve(root, 'Src/domain/hand/HandFlowCoordinator.ts'), 'utf8'));
+    expect(interfaceMethodProperties(coordinator, 'HandFlowCoordinator', 'uiAccess'))
+      .toEqual([['publicAccess', 'PublicHandAccess'], ['ownHand', 'PlayerHandAccess']]);
   });
 });
 
