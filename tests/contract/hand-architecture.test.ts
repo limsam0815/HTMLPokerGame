@@ -21,6 +21,7 @@ const handTypes = `${handDirectory}handtypes.ts`;
 const handState = `${handDirectory}handstate.ts`;
 const handSession = `${handDirectory}handsession.ts`;
 const handCoordinator = `${handDirectory}handflowcoordinator.ts`;
+const appHandRuntime = 'src/app/hand-flow-runtime.ts';
 const workerBridge = `${handDirectory}handworkerbridge.ts`;
 const handTestDirectory = 'tests/';
 const internalCoreTests = new Set([
@@ -138,7 +139,8 @@ function allowedEdge(from: string, to: string, production: boolean): boolean {
     'tests/unit/hand-worker-bridge.test.ts'].includes(from);
   if (to === handState) return from === handSession || (!production && internalCoreTests.has(from));
   if (to === handSession) return from === handCoordinator || (!production && trustedFactoryTests.has(from));
-  if (to === handCoordinator) return !production && trustedCoordinatorTests.has(from);
+  if (to === handCoordinator) return production ? from === appHandRuntime : trustedCoordinatorTests.has(from);
+  if (to === appHandRuntime) return production && from === 'src/main.tsx';
   return true;
 }
 
@@ -387,6 +389,23 @@ describe('A06 hand architecture import and export boundaries', () => {
       readFileSync(resolve(root, 'Src/domain/hand/HandFlowCoordinator.ts'), 'utf8'));
     expect(interfaceMethodProperties(coordinator, 'HandFlowCoordinator', 'uiAccess'))
       .toEqual([['publicAccess', 'PublicHandAccess'], ['ownHand', 'PlayerHandAccess']]);
+  });
+
+  it('allows the app runtime root to create the shared Host and blocks UI and Worker imports of it', async () => {
+    expect(await auditGraph(vite, true, ['Src/main.tsx'])).toEqual([]);
+    const fixtures = new Map([
+      ['src/app/app.tsx', "import './hand-flow-runtime.ts';"],
+      ['src/workers/ai.ts', "import '../app/hand-flow-runtime.ts';"],
+    ]);
+    expect(await auditGraph(vite, true, ['Src/app/App.tsx', 'Src/workers/ai.ts'], fixtures)).toEqual([
+      `src/app/app.tsx -> ${appHandRuntime}`,
+      `src/workers/ai.ts -> ${appHandRuntime}`,
+    ]);
+    const coordinatorSource = readFileSync(resolve(root, 'Src/domain/hand/HandFlowCoordinator.ts'), 'utf8');
+    const exportedFunctions = parse('Src/domain/hand/HandFlowCoordinator.ts', coordinatorSource).body.flatMap((statement) =>
+      statement.type === 'ExportNamedDeclaration' && statement.declaration?.type === 'FunctionDeclaration'
+        ? [statement.declaration.id?.name] : []);
+    expect(exportedFunctions).toEqual(['createHandFlowRuntimeHost']);
   });
 });
 

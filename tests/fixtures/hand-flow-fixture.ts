@@ -1,6 +1,6 @@
 import { vi } from 'vitest';
 import {
-  createHandFlowCoordinator,
+  createHandFlowRuntimeHost,
   type HandFlowCoordinatorOptions,
   type HandFlowEndpointSpec,
   type HumanDecisionRequest,
@@ -11,56 +11,31 @@ import { createPositionSnapshot } from '../../Src/domain/positions';
 import { SeatMap } from '../../Src/domain/seat-map';
 
 type FundingActionCheck = Parameters<HandFlowCoordinatorOptions['funding']['prepareActionCheck']>[0];
+type ReadCommittedBlinds = HandFlowCoordinatorOptions['funding']['readCommittedBlinds'];
+type OpeningFacts = Extract<ReturnType<ReadCommittedBlinds>, { ok: true }>['value'];
 
 interface FixtureOptions {
+  readonly runtime?: ReturnType<typeof createHandFlowTestRuntime>;
+  readonly challengeId?: string;
+  readonly openingKey?: string;
+  readonly workerChannel?: (playerId: PlayerId) => EventTarget;
   readonly transformEndpoints?: (endpoints: readonly HandFlowEndpointSpec[]) => readonly HandFlowEndpointSpec[];
   readonly verifyFunding?: (check: FundingActionCheck) => boolean;
 }
 
-export function createHandFlowFixture(
-  playerCount = 2,
-  stacks: Readonly<Record<string, number>> = {},
-  buttonPlayerId: PlayerId = 'human',
-  fixtureOptions: FixtureOptions = {},
-) {
-  const players = [
-    { playerId: 'human', kind: 'human' as const },
-    ...Array.from({ length: playerCount - 1 }, (_, index) => ({
-      playerId: `ai-${index + 1}`,
-      kind: 'ai' as const,
-    })),
-  ];
-  const seatMap = SeatMap.create(players);
-  const position = createPositionSnapshot(seatMap, buttonPlayerId);
-  const grant = Object.freeze({});
+export function createHandFlowTestRuntime() {
+  const host = createHandFlowRuntimeHost();
+  const grants = new WeakMap<object, Omit<OpeningFacts, 'factoryScope'>>();
   const proofChecks = new WeakMap<object, FundingActionCheck>();
+  const fundingVerifiers = new Map<string, NonNullable<FixtureOptions['verifyFunding']>>();
+  const readCommittedBlinds = vi.fn<ReadCommittedBlinds>((grant, factoryScope) => {
+    const facts = grants.get(grant);
+    return facts
+      ? { ok: true, value: Object.freeze({ factoryScope, ...facts }) }
+      : { ok: false, code: 'INVALID_FUNDING_STATE' };
+  });
   const funding: HandFlowCoordinatorOptions['funding'] = {
-    readCommittedBlinds: (receivedGrant, factoryScope) => {
-      if (receivedGrant !== grant) return { ok: false, code: 'INVALID_FUNDING_STATE' };
-      const playersAfterBlinds = Object.freeze(position.assignments.map((assignment) => {
-        const startingStack_u = stacks[assignment.playerId] ?? 100;
-        const blind_u = assignment.isBigBlind ? 2 : assignment.isSmallBlind ? 1 : 0;
-        const paid_u = Math.min(startingStack_u, blind_u);
-        return Object.freeze({
-          playerId: assignment.playerId,
-          streetContribution_u: paid_u,
-          remainingStack_u: startingStack_u - paid_u,
-        });
-      }));
-      return {
-        ok: true,
-        value: Object.freeze({
-          factoryScope,
-          challengeId: 'coordinator-test',
-          openingKey: 'opening-1',
-          handId: `hand-${playerCount}`,
-          seatMap,
-          position,
-          playersAfterBlinds,
-          committedFundingVersion: 'committed-1',
-        }),
-      };
-    },
+    readCommittedBlinds,
     prepareActionCheck: (input) => {
       const before = input.bettingBase.players.find((player) => player.playerId === input.actorId);
       const after = input.bettingNext.players.find((player) => player.playerId === input.actorId);
@@ -71,15 +46,60 @@ export function createHandFlowFixture(
       proofChecks.set(proof, input);
       return { ok: true, value: proof };
     },
-    verifyActionCheck: (proof, input) => proofChecks.get(proof) === input && fixtureOptions.verifyFunding?.(input) !== false
+    verifyActionCheck: (proof, input) => proofChecks.get(proof) === input && fundingVerifiers.get(input.handId)?.(input) !== false
       ? { ok: true, value: true }
       : { ok: false, code: 'INVALID_FUNDING_STATE' },
   };
+  const randomSource = { nextInt: vi.fn((maxExclusive: number) => maxExclusive - 1) };
+
+  return { host, grants, funding, fundingVerifiers, readCommittedBlinds, randomSource };
+}
+
+export function prepareHandFlowFixture(
+  playerCount = 2,
+  stacks: Readonly<Record<string, number>> = {},
+  buttonPlayerId: PlayerId = 'human',
+  fixtureOptions: FixtureOptions = {},
+) {
+  const runtime = fixtureOptions.runtime ?? createHandFlowTestRuntime();
+  const challengeId = fixtureOptions.challengeId ?? 'coordinator-test';
+  const openingKey = fixtureOptions.openingKey ?? 'opening-1';
+  const handId = `${challengeId}:${openingKey}:hand-${playerCount}`;
+  const players = [
+    { playerId: 'human', kind: 'human' as const },
+    ...Array.from({ length: playerCount - 1 }, (_, index) => ({
+      playerId: `ai-${index + 1}`,
+      kind: 'ai' as const,
+    })),
+  ];
+  const seatMap = SeatMap.create(players);
+  const position = createPositionSnapshot(seatMap, buttonPlayerId);
+  const grant = Object.freeze({});
+  const playersAfterBlinds = Object.freeze(position.assignments.map((assignment) => {
+    const startingStack_u = stacks[assignment.playerId] ?? 100;
+    const blind_u = assignment.isBigBlind ? 2 : assignment.isSmallBlind ? 1 : 0;
+    const paid_u = Math.min(startingStack_u, blind_u);
+    return Object.freeze({
+      playerId: assignment.playerId,
+      streetContribution_u: paid_u,
+      remainingStack_u: startingStack_u - paid_u,
+    });
+  }));
+  runtime.grants.set(grant, Object.freeze({
+    challengeId, openingKey, handId, seatMap, position, playersAfterBlinds, committedFundingVersion: 'committed-1',
+  }));
+  if (fixtureOptions.verifyFunding) runtime.fundingVerifiers.set(handId, fixtureOptions.verifyFunding);
+
   const humanDecision = vi.fn();
   const terminalHandoff = vi.fn();
   const failure = vi.fn();
   const workerRequests = new Map<PlayerId, { readonly requestId: string; readonly payload: unknown }>();
   const workerChannels = new Map<PlayerId, EventTarget>();
+  const workerTransports = new Map<PlayerId, {
+    readonly postMessage: ReturnType<typeof vi.fn<(payload: unknown) => void>>;
+    readonly addMessageListener: ReturnType<typeof vi.fn<(listener: (event: MessageEvent<unknown>) => void) => void>>;
+    readonly removeMessageListener: ReturnType<typeof vi.fn<(listener: (event: MessageEvent<unknown>) => void) => void>>;
+  }>();
   const endpoints: HandFlowEndpointSpec[] = seatMap.assignments.map(({ physicalSeatId, playerId, kind }) => {
     if (kind === 'human') {
       return {
@@ -90,31 +110,29 @@ export function createHandFlowFixture(
         postHumanDecision: humanDecision,
       };
     }
-    const channel = new EventTarget();
+    const channel = fixtureOptions.workerChannel?.(playerId) ?? new EventTarget();
     workerChannels.set(playerId, channel);
-    return {
-      seatId: physicalSeatId,
-      playerId,
-      kind,
-      endpoint: channel,
-      postMessage: (payload: unknown) => {
+    const transport = {
+      postMessage: vi.fn((payload: unknown) => {
         const request = payload as { readonly requestId: string };
         workerRequests.set(playerId, { requestId: request.requestId, payload });
-      },
-      addMessageListener: (listener: (event: MessageEvent<unknown>) => void) => {
+      }),
+      addMessageListener: vi.fn((listener: (event: MessageEvent<unknown>) => void) => {
         channel.addEventListener('message', listener as EventListener);
-      },
-      removeMessageListener: (listener: (event: MessageEvent<unknown>) => void) => {
+      }),
+      removeMessageListener: vi.fn((listener: (event: MessageEvent<unknown>) => void) => {
         channel.removeEventListener('message', listener as EventListener);
-      },
+      }),
     };
+    workerTransports.set(playerId, transport);
+    return { seatId: physicalSeatId, playerId, kind, endpoint: channel, ...transport };
   });
   const options: HandFlowCoordinatorOptions = {
-    openingKey: 'opening-1',
-    challengeId: 'coordinator-test',
+    openingKey,
+    challengeId,
     ruleRevision: 'D01-V1.0',
-    randomSource: { nextInt: (maxExclusive) => maxExclusive - 1 },
-    funding,
+    randomSource: runtime.randomSource,
+    funding: runtime.funding,
     smallBlind_u: 1,
     bigBlind_u: 2,
     seatMap,
@@ -122,7 +140,20 @@ export function createHandFlowFixture(
     requestTerminal: terminalHandoff,
     onFailure: failure,
   };
-  const coordinator = createHandFlowCoordinator(options);
+
+  return { runtime, options, grant, endpoints, humanDecision, terminalHandoff, failure, workerRequests,
+    workerChannels, workerTransports, handId };
+}
+
+export function createHandFlowFixture(
+  playerCount = 2,
+  stacks: Readonly<Record<string, number>> = {},
+  buttonPlayerId: PlayerId = 'human',
+  fixtureOptions: FixtureOptions = {},
+) {
+  const prepared = prepareHandFlowFixture(playerCount, stacks, buttonPlayerId, fixtureOptions);
+  const { runtime, options, grant, humanDecision, workerRequests, workerChannels } = prepared;
+  const coordinator = runtime.host.createCoordinator(options);
   coordinator.lifecycle.beginOpening();
   const opened = coordinator.open(grant);
   if (!opened.ok) throw new Error(`Hand opening failed: ${opened.code}`);
@@ -151,14 +182,8 @@ export function createHandFlowFixture(
   }
 
   return {
+    ...prepared,
     coordinator,
-    grant,
-    endpoints,
-    humanDecision,
-    terminalHandoff,
-    failure,
-    workerRequests,
-    workerChannels,
     opened,
     requestHumanDecision,
     decideWithWorker,

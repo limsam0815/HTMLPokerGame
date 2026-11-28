@@ -27,16 +27,26 @@ import { createWorkerDecisionRequest, parseWorkerActionReply } from './HandWorke
 
 type HandFactory = ReturnType<typeof createHandSessionFactory>;
 
-export interface HandFlowEndpointSpec {
+interface EndpointIdentity {
   readonly seatId: PhysicalSeatId;
   readonly playerId: PlayerId;
-  readonly kind: 'human' | 'ai';
   readonly endpoint: object;
-  readonly postMessage?: (message: unknown) => void;
-  readonly postHumanDecision?: (message: HumanDecisionRequest) => void;
-  readonly addMessageListener?: (listener: (event: MessageEvent<unknown>) => void) => void;
-  readonly removeMessageListener?: (listener: (event: MessageEvent<unknown>) => void) => void;
 }
+
+type WorkerListener = (event: MessageEvent<unknown>) => void;
+
+export type HandFlowEndpointSpec = EndpointIdentity & (
+  | {
+    readonly kind: 'ai';
+    readonly postMessage: (message: unknown) => void;
+    readonly addMessageListener: (listener: WorkerListener) => void;
+    readonly removeMessageListener: (listener: WorkerListener) => void;
+  }
+  | {
+    readonly kind: 'human';
+    readonly postHumanDecision: (message: HumanDecisionRequest) => void;
+  }
+);
 
 export interface HandFlowCoordinatorOptions extends Omit<HandSessionOptions, 'funding'> {
   readonly openingKey: string;
@@ -49,6 +59,19 @@ export interface HandFlowCoordinatorOptions extends Omit<HandSessionOptions, 'fu
   readonly onFailure?: (failure: HandFlowFailure) => void;
   readonly requestPause?: (request: HandFlowLifecycleRequest) => void;
   readonly requestContinue?: (request: HandFlowLifecycleRequest) => void;
+}
+
+export interface HandFlowRuntimeHost {
+  createCoordinator(options: HandFlowCoordinatorOptions): HandFlowCoordinator;
+}
+
+type ChallengeConfig = Pick<HandFlowCoordinatorOptions,
+  'challengeId' | 'funding' | 'ruleRevision' | 'randomSource' | 'smallBlind_u' | 'bigBlind_u'>;
+
+interface ChallengeRuntime {
+  readonly config: ChallengeConfig;
+  readonly composition: HandFactory;
+  readonly openingKeys: Set<string>;
 }
 
 export interface HandFlowFailure {
@@ -189,10 +212,21 @@ function assertEndpointCoverage(seatMap: SeatMap, specs: readonly HandFlowEndpoi
   const players = new Set<PlayerId>();
   const seats = new Set<PhysicalSeatId>();
   for (const spec of specs) {
+    if (!spec || (typeof spec.endpoint !== 'object' && typeof spec.endpoint !== 'function') ||
+        spec.endpoint === null) {
+      throw new TypeError('An endpoint must be an object.');
+    }
     const seat = seatMap.assignmentAt(spec.seatId);
     if (!seat || seat.playerId !== spec.playerId || seat.kind !== spec.kind ||
         seen.has(spec.endpoint) || players.has(spec.playerId) || seats.has(spec.seatId)) {
       throw new TypeError('Endpoint specifications must match unique occupied seats.');
+    }
+    if (spec.kind === 'ai' && (typeof spec.postMessage !== 'function' ||
+        typeof spec.addMessageListener !== 'function' || typeof spec.removeMessageListener !== 'function')) {
+      throw new TypeError('AI endpoints require postMessage, addMessageListener and removeMessageListener functions.');
+    }
+    if (spec.kind === 'human' && typeof spec.postHumanDecision !== 'function') {
+      throw new TypeError('Human endpoints require a postHumanDecision function.');
     }
     seen.add(spec.endpoint);
     players.add(spec.playerId);
@@ -308,18 +342,65 @@ function decisionOptions(envelope: DecisionEnvelope): DecisionActionOptions {
   });
 }
 
-export function createHandFlowCoordinator(options: HandFlowCoordinatorOptions): HandFlowCoordinator {
-  const { seatMap, endpoints: specs, funding, openingKey, challengeId, ruleRevision,
-    randomSource, smallBlind_u, bigBlind_u } = options;
-  if (!Number.isSafeInteger(smallBlind_u) || !Number.isSafeInteger(bigBlind_u)) {
-    throw new TypeError('Explicit blind amounts are required.');
+export function createHandFlowRuntimeHost(): HandFlowRuntimeHost {
+  const challenges = new Map<string, ChallengeRuntime>();
+  const initializing = new Set<string>();
+  const occupiedEndpoints = new WeakMap<object, object>();
+
+  function reserveEndpoints(specs: readonly HandFlowEndpointSpec[]): (() => void) | undefined {
+    const endpoints = specs.map(({ endpoint }) => endpoint);
+    if (endpoints.some((endpoint) => occupiedEndpoints.has(endpoint))) return undefined;
+    const reservation = {};
+    for (const endpoint of endpoints) occupiedEndpoints.set(endpoint, reservation);
+    return () => {
+      for (const endpoint of endpoints) {
+        if (occupiedEndpoints.get(endpoint) === reservation) occupiedEndpoints.delete(endpoint);
+      }
+    };
   }
-  assertEndpointCoverage(seatMap, specs);
-  const composition: HandFactory = createHandSessionFactory({
-    challengeId, ruleRevision, randomSource, funding, smallBlind_u, bigBlind_u,
+
+  return Object.freeze({
+    createCoordinator(input: HandFlowCoordinatorOptions): HandFlowCoordinator {
+      const endpoints = Object.freeze(input.endpoints.map((spec) => Object.freeze({ ...spec })));
+      const options = Object.freeze({ ...input, endpoints });
+      const { seatMap, funding, openingKey, challengeId, ruleRevision, randomSource, smallBlind_u, bigBlind_u } = options;
+      if (typeof openingKey !== 'string' || openingKey.trim() === '') throw new TypeError('An opening key is required.');
+      if (!Number.isSafeInteger(smallBlind_u) || !Number.isSafeInteger(bigBlind_u)) {
+        throw new TypeError('Explicit blind amounts are required.');
+      }
+      assertEndpointCoverage(seatMap, endpoints);
+      let runtime = challenges.get(challengeId);
+      if (runtime) {
+        const { config } = runtime;
+        if (config.ruleRevision !== ruleRevision || config.randomSource !== randomSource ||
+            config.funding !== funding || config.smallBlind_u !== smallBlind_u || config.bigBlind_u !== bigBlind_u) {
+          throw new TypeError('Conflicting hand flow configuration for this challenge.');
+        }
+      } else {
+        if (initializing.has(challengeId)) throw new Error('Hand flow initialization is already active for this challenge.');
+        const config = Object.freeze({ challengeId, ruleRevision, randomSource, funding, smallBlind_u, bigBlind_u });
+        initializing.add(challengeId);
+        try {
+          runtime = { config, composition: createHandSessionFactory(config), openingKeys: new Set() };
+          challenges.set(challengeId, runtime);
+        } finally {
+          initializing.delete(challengeId);
+        }
+      }
+      if (runtime.openingKeys.has(openingKey)) throw new TypeError('Duplicate opening key for this challenge.');
+      runtime.openingKeys.add(openingKey);
+      return createHandFlowCoordinator(options, runtime.composition, () => reserveEndpoints(endpoints));
+    },
   });
-  const endpointRecords: readonly EndpointRecord[] = Object.freeze(specs.map((input) => {
-    const spec = Object.freeze({ ...input });
+}
+
+function createHandFlowCoordinator(
+  options: HandFlowCoordinatorOptions,
+  composition: HandFactory,
+  reserveEndpoints: () => (() => void) | undefined,
+): HandFlowCoordinator {
+  const { endpoints: specs, openingKey } = options;
+  const endpointRecords: readonly EndpointRecord[] = Object.freeze(specs.map((spec) => {
     const endpointGrant = composition.registerSeatTarget({
       openingKey,
       seatId: spec.seatId,
@@ -340,6 +421,7 @@ export function createHandFlowCoordinator(options: HandFlowCoordinatorOptions): 
   let handoff: TerminalHandOff | undefined;
   let failedHandoff = false;
   let handoffDelivered = false;
+  let activeBinding: { readonly flow: HandFlowAccess; readonly dispose: () => void } | undefined;
 
   const lifecycle: HandFlowLifecycleRequests = Object.freeze({
     requestOpeningPermit: () => composition.execution.current(openingScope)?.epoch,
@@ -448,26 +530,63 @@ export function createHandFlowCoordinator(options: HandFlowCoordinatorOptions): 
     return result;
   }
 
-  const detachListeners: (() => void)[] = [];
-  for (const record of endpointRecords) {
-    if (record.spec.kind !== 'ai' || !record.spec.addMessageListener) continue;
-    const endpoint = record.spec.endpoint;
-    const listener = (event: MessageEvent<unknown>) => {
-      if (closed || event.currentTarget !== endpoint) return;
-      const data = event.data;
-      const requestId = typeof data === 'object' && data !== null && 'requestId' in data
-        ? data.requestId : undefined;
-      if (typeof requestId !== 'string') return;
-      const reply = parseWorkerActionReply(requestId, data);
-      if (!reply.ok) {
-        reportFailure('endpoint', reply.code);
-        return;
+  function installWorkerListeners(detachListeners: (() => void)[]): void {
+    for (const { spec } of endpointRecords) {
+      if (spec.kind !== 'ai') continue;
+      const { endpoint } = spec;
+      let attached = true;
+      const listener: WorkerListener = (event) => {
+        if (!attached || !opened || closed || event.currentTarget !== endpoint) return;
+        const data = event.data;
+        const requestId = typeof data === 'object' && data !== null && 'requestId' in data
+          ? data.requestId : undefined;
+        if (typeof requestId !== 'string') return;
+        const reply = parseWorkerActionReply(requestId, data);
+        if (!reply.ok) {
+          reportFailure('endpoint', reply.code);
+          return;
+        }
+        const result = acceptReply(endpoint, reply.value.requestId, reply.value.selection);
+        if (!result.ok) reportFailure('command', result.code);
+      };
+      // An adapter can attach a listener before throwing.
+      detachListeners.push(() => {
+        attached = false;
+        spec.removeMessageListener(listener);
+      });
+      spec.addMessageListener(listener);
+    }
+  }
+
+  function openBinding(grant: CommittedBlindsGrant, bindings: readonly TrustedSeatBinding[]) {
+    const permit = composition.execution.current(openingScope)?.permit;
+    if (activeBinding) return composition.factory.open(grant, bindings, permit);
+    if (!permit) return { ok: false as const, code: 'MATCH_NOT_RUNNING' };
+    const release = reserveEndpoints();
+    if (!release) return { ok: false as const, code: 'ENDPOINT_IN_USE' };
+    const detachListeners: (() => void)[] = [];
+    const dispose = () => {
+      for (const detach of detachListeners.splice(0).reverse()) {
+        try {
+          detach();
+        } catch {
+          reportFailure('endpoint', 'WORKER_DETACH_FAILED');
+        }
       }
-      const result = acceptReply(endpoint, reply.value.requestId, reply.value.selection);
-      if (!result.ok) reportFailure('command', result.code);
+      release();
     };
-    record.spec.addMessageListener(listener);
-    detachListeners.push(() => record.spec.removeMessageListener?.(listener));
+    try {
+      try {
+        installWorkerListeners(detachListeners);
+      } catch {
+        return { ok: false as const, code: 'WORKER_LISTENER_INSTALL_FAILED' };
+      }
+      const result = composition.factory.open(grant, bindings, permit);
+      if (result.ok) activeBinding = { flow: result.facade.flow, dispose };
+      return result;
+    } finally {
+      if (!activeBinding) dispose();
+    }
   }
 
   function open(grant: CommittedBlindsGrant) {
@@ -478,8 +597,7 @@ export function createHandFlowCoordinator(options: HandFlowCoordinatorOptions): 
       kind: spec.kind,
       endpointGrant,
     }));
-    const openingPermit = composition.execution.current(openingScope)?.permit;
-    const result = writeToOwner(() => composition.factory.open(grant, bindings, openingPermit));
+    const result = writeToOwner(() => openBinding(grant, bindings));
     if (!result.ok) {
       reportFailure('opening', result.code);
       return Object.freeze({ ok: false as const, code: result.code });
@@ -575,7 +693,7 @@ export function createHandFlowCoordinator(options: HandFlowCoordinatorOptions): 
     const request = Object.freeze({ requestId, actions: decisionOptions(decision.envelope) });
     if (endpoint.spec.kind === 'ai') {
       try {
-        endpoint.spec.postMessage?.(createWorkerDecisionRequest(requestId, view.value, decision.envelope, snapshot.betting));
+        endpoint.spec.postMessage(createWorkerDecisionRequest(requestId, view.value, decision.envelope, snapshot.betting));
       } catch {
         pendingByEndpoint.delete(endpoint.spec.endpoint);
         reportFailure('endpoint', 'WORKER_POST_FAILED');
@@ -583,7 +701,7 @@ export function createHandFlowCoordinator(options: HandFlowCoordinatorOptions): 
       return;
     }
     try {
-      endpoint.spec.postHumanDecision?.(request);
+      endpoint.spec.postHumanDecision(request);
     } catch {
       pendingByEndpoint.delete(endpoint.spec.endpoint);
       reportFailure('endpoint', 'HUMAN_DECISION_DELIVERY_FAILED');
@@ -656,20 +774,15 @@ export function createHandFlowCoordinator(options: HandFlowCoordinatorOptions): 
 
   function revoke(): boolean {
     if (closed || (!opened && committing)) return false;
-    if (opened && !composition.factory.revoke(opened.flow).ok) return false;
+    if (activeBinding && !composition.factory.revoke(activeBinding.flow).ok) return false;
     closed = true;
     pendingByEndpoint.clear();
     completedByRequest.clear();
     completedStreetCommands.clear();
     if (opened) composition.execution.revoke(opened.scope);
     composition.execution.revoke(openingScope);
-    for (const detach of detachListeners.splice(0)) {
-      try {
-        detach();
-      } catch {
-        reportFailure('endpoint', 'WORKER_DETACH_FAILED');
-      }
-    }
+    activeBinding?.dispose();
+    activeBinding = undefined;
     return true;
   }
 

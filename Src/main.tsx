@@ -1,5 +1,6 @@
 import { render } from 'preact';
 import { App } from './app/App';
+import './app/hand-flow-runtime';
 import './presentation/styles/base.css';
 
 const root = document.getElementById('app');
