@@ -22,6 +22,9 @@ const handState = `${handDirectory}handstate.ts`;
 const handSession = `${handDirectory}handsession.ts`;
 const handCoordinator = `${handDirectory}handflowcoordinator.ts`;
 const appHandRuntime = 'src/app/hand-flow-runtime.ts';
+const appEntry = 'src/main.tsx';
+const appComponent = 'src/app/app.tsx';
+const appInjectionTest = 'tests/unit/app-hand-flow-runtime.test.ts';
 const workerBridge = `${handDirectory}handworkerbridge.ts`;
 const handTestDirectory = 'tests/';
 const internalCoreTests = new Set([
@@ -36,6 +39,7 @@ const trustedFactoryTests = new Set([
 const trustedCoordinatorTests = new Set([
   'tests/fixtures/hand-flow-fixture.ts',
   'tests/e2e/hand-flow-worker.spec.ts',
+  appInjectionTest,
 ]);
 
 function key(file: string): string {
@@ -62,7 +66,7 @@ function isImportMeta(node: ESTree.Node): boolean {
 }
 
 type Dependency =
-  | { readonly kind: 'module'; readonly id: string | undefined }
+  | { readonly kind: 'module'; readonly id: string | undefined; readonly typeOnly?: boolean }
   | { readonly kind: 'glob'; readonly patterns: readonly (string | undefined)[]; readonly base: string | undefined };
 
 function dependencies(program: ESTree.Program): Dependency[] {
@@ -71,7 +75,9 @@ function dependencies(program: ESTree.Program): Dependency[] {
     references.push({ kind: 'module', id: staticString(node) });
   };
   new Visitor({
-    ImportDeclaration: (node) => add(node.source),
+    ImportDeclaration: (node) => references.push({
+      kind: 'module', id: staticString(node.source), typeOnly: node.importKind === 'type',
+    }),
     ExportNamedDeclaration: (node) => { if (node.source) add(node.source); },
     ExportAllDeclaration: (node) => add(node.source),
     ImportExpression: (node) => add(node.source),
@@ -133,14 +139,18 @@ function checkBarrel(program: ESTree.Program): string[] {
   return violations;
 }
 
-function allowedEdge(from: string, to: string, production: boolean): boolean {
+function allowedEdge(from: string, to: string, production: boolean, typeOnly: boolean): boolean {
   if (production && to.startsWith(handTestDirectory)) return false;
   if (to === handTypes) return [publicBarrel, handState, handSession, handCoordinator, workerBridge,
     'tests/unit/hand-worker-bridge.test.ts'].includes(from);
   if (to === handState) return from === handSession || (!production && internalCoreTests.has(from));
   if (to === handSession) return from === handCoordinator || (!production && trustedFactoryTests.has(from));
-  if (to === handCoordinator) return production ? from === appHandRuntime : trustedCoordinatorTests.has(from);
-  if (to === appHandRuntime) return production && from === 'src/main.tsx';
+  if (to === handCoordinator) {
+    return from === appEntry || (from === appHandRuntime && typeOnly) ||
+      (!production && trustedCoordinatorTests.has(from));
+  }
+  if (to === appEntry) return from === 'index.html' || (!production && from === appInjectionTest);
+  if (to === appHandRuntime) return from === appComponent || (!production && from === appInjectionTest);
   return true;
 }
 
@@ -240,9 +250,9 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
     if (from === publicBarrel && program) violations.push(...checkBarrel(program));
     const references = program ? dependencies(program) : htmlDependencies(file, source);
 
-    const visitEdge = (resolvedFile: string) => {
+    const visitEdge = (resolvedFile: string, typeOnly = false) => {
       const to = key(resolvedFile);
-      if (!allowedEdge(from, to, production)) violations.push(`${from} -> ${to}`);
+      if (!allowedEdge(from, to, production, typeOnly)) violations.push(`${from} -> ${to}`);
       else if (to.startsWith('../')) violations.push(`${from} -> external file ${resolvedFile}`);
       else if (!to.startsWith('node_modules/') && isSource(resolvedFile)) queue.push(resolvedFile);
     };
@@ -262,7 +272,7 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
       const id = barePath(reference.id).replaceAll('\\', '/');
       const fixture = id.startsWith('/') ? resolve(root, `.${id}`) : resolve(dirname(file), id);
       if (fixtures.has(key(fixture))) {
-        visitEdge(fixture);
+        visitEdge(fixture, reference.typeOnly);
         continue;
       }
       const result = await resolver.resolveId(id, normalizePath(file));
@@ -271,7 +281,7 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
         violations.push(`${from}: unresolved module ${reference.id}`);
         continue;
       }
-      visitEdge(realpathSync(barePath(result.id)));
+      visitEdge(realpathSync(barePath(result.id)), reference.typeOnly);
     }
   }
   return violations;
@@ -391,21 +401,32 @@ describe('A06 hand architecture import and export boundaries', () => {
       .toEqual([['publicAccess', 'PublicHandAccess'], ['ownHand', 'PlayerHandAccess']]);
   });
 
-  it('allows the app runtime root to create the shared Host and blocks UI and Worker imports of it', async () => {
-    expect(await auditGraph(vite, true, ['Src/main.tsx'])).toEqual([]);
+  it('allows Host creation at the entry point and blocks UI and Worker access to its import path', async () => {
+    expect(await auditGraph(vite, true, ['index.html'])).toEqual([]);
     const fixtures = new Map([
-      ['src/app/app.tsx', "import './hand-flow-runtime.ts';"],
-      ['src/workers/ai.ts', "import '../app/hand-flow-runtime.ts';"],
+      ['src/presentation/table.ts', "import '../app/hand-flow-runtime.ts'; import '../main.tsx';"],
+      ['src/workers/ai.ts', "import '../app/hand-flow-runtime.ts'; import '../main.tsx';"],
     ]);
-    expect(await auditGraph(vite, true, ['Src/app/App.tsx', 'Src/workers/ai.ts'], fixtures)).toEqual([
-      `src/app/app.tsx -> ${appHandRuntime}`,
+    expect(await auditGraph(vite, true, ['Src/presentation/table.ts', 'Src/workers/ai.ts'], fixtures)).toEqual([
+      `src/presentation/table.ts -> ${appHandRuntime}`,
+      `src/presentation/table.ts -> ${appEntry}`,
       `src/workers/ai.ts -> ${appHandRuntime}`,
+      `src/workers/ai.ts -> ${appEntry}`,
     ]);
     const coordinatorSource = readFileSync(resolve(root, 'Src/domain/hand/HandFlowCoordinator.ts'), 'utf8');
     const exportedFunctions = parse('Src/domain/hand/HandFlowCoordinator.ts', coordinatorSource).body.flatMap((statement) =>
       statement.type === 'ExportNamedDeclaration' && statement.declaration?.type === 'FunctionDeclaration'
         ? [statement.declaration.id?.name] : []);
     expect(exportedFunctions).toEqual(['createHandFlowRuntimeHost']);
+  });
+
+  it('limits the application Context module to a type-only dependency on the coordinator', async () => {
+    const fixtures = new Map([
+      [appHandRuntime, "import { createHandFlowRuntimeHost } from '../domain/hand/HandFlowCoordinator';"],
+    ]);
+    expect(await auditGraph(vite, true, ['Src/app/hand-flow-runtime.ts'], fixtures)).toEqual([
+      `${appHandRuntime} -> ${handCoordinator}`,
+    ]);
   });
 });
 
