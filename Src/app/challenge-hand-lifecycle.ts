@@ -435,9 +435,9 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
 
     const facade = Object.freeze<ChallengeHandLifecycleFacade>({
       requestOpenHand(intent) {
+        if (openingReserved || checkingContinue) return fail('OPENING_IN_PROGRESS');
         if (current) return fail(current.terminal.readState().status === 'REJECTED'
           ? 'TERMINAL_REJECTED' : 'HAND_ALREADY_OPENED');
-        if (openingReserved) return fail('OPENING_IN_PROGRESS');
         if (failedOpening) return failedOpening;
         openingReserved = true;
         try {

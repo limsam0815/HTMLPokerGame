@@ -568,6 +568,44 @@ describe('R01 lifecycle and terminal settlement through a real B2 Host', () => {
     expect(fixture.counts()).toMatchObject({ prepareOpening: 2, createCoordinator: 2, open: 2, committedBlindReads: 2 });
   });
 
+  it('FIX01 rejects a public opening during the second hand B2 open callback', () => {
+    const openedInB2: HandFlowCoordinator[] = [];
+    let tryPublicOpening: (() => void) | undefined;
+    const fixture = setup({ afterB2Open: (coordinator) => {
+      openedInB2.push(coordinator);
+      if (openedInB2.length === 2) tryPublicOpening?.();
+    } });
+    const { facade, identity, record, coordinator: firstCoordinator } = foldToReady(fixture);
+    record.result = fixture.receiptSource.published(identity.sessionKey);
+    record.notify();
+    expect(facade.readStatus()).toMatchObject({ phase: 'SETTLED', identity });
+    const { actionFunding } = fixture.counts();
+
+    const retry = vi.fn(() => ({
+      statusBeforeRequest: facade.readStatus(),
+      result: facade.requestOpenHand(),
+    }));
+    tryPublicOpening = retry;
+    const next = facade.requestContinue(previous(facade));
+
+    expect(retry).toHaveBeenCalledOnce();
+    expect({ attempt: retry.mock.results[0].value, counts: fixture.counts() }).toEqual({
+      attempt: { statusBeforeRequest: undefined, result: { ok: false, code: 'OPENING_IN_PROGRESS' } },
+      counts: { prepareOpening: 2, createCoordinator: 2, open: 2, committedBlindReads: 2, actionFunding },
+    });
+    expect(next.ok).toBe(true);
+    if (!next.ok) throw new Error(next.code);
+    expect(next.identity.handId).not.toBe(identity.handId);
+    expect(facade.readStatus()).toEqual({ phase: 'WAITING', identity: next.identity });
+    expect(openedInB2).toHaveLength(2);
+    expect(fixture.coordinators).toHaveLength(2);
+    expect(firstCoordinator.readEvents(null)).toEqual({ ok: false, code: 'SESSION_CLOSED' });
+    expect(openedInB2[1].getStatus().version).toMatchObject({
+      handId: next.identity.handId, sessionKey: next.identity.sessionKey,
+    });
+    expect(fixture.receiptSource.bind).toHaveBeenCalledTimes(2);
+  });
+
   it('R01-A-04 respects a completed challenge even with a valid fixture confirmation', () => {
     const fixture = setup({ canContinue: () => false });
     const { facade, identity, record } = foldToReady(fixture);
