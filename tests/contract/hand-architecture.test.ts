@@ -21,10 +21,17 @@ const handTypes = `${handDirectory}handtypes.ts`;
 const handState = `${handDirectory}handstate.ts`;
 const handSession = `${handDirectory}handsession.ts`;
 const handCoordinator = `${handDirectory}handflowcoordinator.ts`;
+const terminalSettlement = `${handDirectory}terminalsettlement.ts`;
+const approvedRuleProfile = 'src/app/approved-rule-profile.ts';
+const terminalRuntime = 'src/app/terminal-settlement-runtime.ts';
+const challengeLifecycle = 'src/app/challenge-hand-lifecycle.ts';
 const appHandRuntime = 'src/app/hand-flow-runtime.ts';
 const appEntry = 'src/main.tsx';
 const appComponent = 'src/app/app.tsx';
 const appInjectionTest = 'tests/unit/app-hand-flow-runtime.test.ts';
+const terminalRuntimeTest = 'tests/unit/terminal-settlement-runtime.test.ts';
+const terminalSettlementTest = 'tests/unit/terminal-settlement.test.ts';
+const terminalD01Test = 'tests/contract/terminal-settlement-d01.test.ts';
 const workerBridge = `${handDirectory}handworkerbridge.ts`;
 const handTestDirectory = 'tests/';
 const internalCoreTests = new Set([
@@ -66,7 +73,7 @@ function isImportMeta(node: ESTree.Node): boolean {
 }
 
 type Dependency =
-  | { readonly kind: 'module'; readonly id: string | undefined; readonly typeOnly?: boolean }
+  | { readonly kind: 'module'; readonly id: string | undefined; readonly typeOnly?: boolean; readonly facadeOnly?: boolean }
   | { readonly kind: 'glob'; readonly patterns: readonly (string | undefined)[]; readonly base: string | undefined };
 
 function dependencies(program: ESTree.Program): Dependency[] {
@@ -75,9 +82,13 @@ function dependencies(program: ESTree.Program): Dependency[] {
     references.push({ kind: 'module', id: staticString(node) });
   };
   new Visitor({
-    ImportDeclaration: (node) => references.push({
-      kind: 'module', id: staticString(node.source), typeOnly: node.importKind === 'type',
-    }),
+    ImportDeclaration: (node) => {
+      const typeOnly = node.importKind === 'type';
+      const facadeOnly = typeOnly && node.specifiers.length > 0 && node.specifiers.every(
+        (specifier) => specifier.type === 'ImportSpecifier' && name(specifier.imported) === 'ChallengeHandLifecycleFacade',
+      );
+      references.push({ kind: 'module', id: staticString(node.source), typeOnly, facadeOnly });
+    },
     ExportNamedDeclaration: (node) => { if (node.source) add(node.source); },
     ExportAllDeclaration: (node) => add(node.source),
     ImportExpression: (node) => add(node.source),
@@ -139,15 +150,31 @@ function checkBarrel(program: ESTree.Program): string[] {
   return violations;
 }
 
-function allowedEdge(from: string, to: string, production: boolean, typeOnly: boolean): boolean {
+function allowedEdge(from: string, to: string, production: boolean, typeOnly: boolean, facadeOnly: boolean): boolean {
   if (production && to.startsWith(handTestDirectory)) return false;
   if (to === handTypes) return [publicBarrel, handState, handSession, handCoordinator, workerBridge,
-    'tests/unit/hand-worker-bridge.test.ts'].includes(from);
+    'tests/unit/hand-worker-bridge.test.ts'].includes(from) || (typeOnly && [
+    terminalSettlement, terminalRuntime, challengeLifecycle, terminalSettlementTest, terminalRuntimeTest,
+  ].includes(from));
   if (to === handState) return from === handSession || (!production && internalCoreTests.has(from));
-  if (to === handSession) return from === handCoordinator || (!production && trustedFactoryTests.has(from));
+  if (to === handSession) return from === handCoordinator || (!production && trustedFactoryTests.has(from)) ||
+    (typeOnly && [terminalSettlement, terminalRuntime, challengeLifecycle, terminalRuntimeTest, appInjectionTest].includes(from));
   if (to === handCoordinator) {
-    return from === appEntry || (from === appHandRuntime && typeOnly) ||
-      (!production && trustedCoordinatorTests.has(from));
+    return from === appEntry || (typeOnly && [challengeLifecycle, terminalRuntime, terminalSettlement,
+      terminalSettlementTest, terminalD01Test].includes(from)) ||
+      (!production && (trustedCoordinatorTests.has(from) || from === terminalRuntimeTest));
+  }
+  if (to === challengeLifecycle) {
+    return from === appEntry || (facadeOnly && [appComponent, appHandRuntime].includes(from)) ||
+      (!production && [appInjectionTest, terminalRuntimeTest].includes(from));
+  }
+  if (to === approvedRuleProfile) {
+    return from === challengeLifecycle || (!production && [appInjectionTest, terminalRuntimeTest].includes(from));
+  }
+  if (to === terminalRuntime) return from === challengeLifecycle || (!production && from === terminalRuntimeTest);
+  if (to === terminalSettlement) {
+    return from === terminalRuntime || (typeOnly && from === challengeLifecycle) ||
+      (!production && [terminalRuntimeTest, terminalSettlementTest, terminalD01Test].includes(from));
   }
   if (to === appEntry) return from === 'index.html' || (!production && from === appInjectionTest);
   if (to === appHandRuntime) return from === appComponent || (!production && from === appInjectionTest);
@@ -250,9 +277,9 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
     if (from === publicBarrel && program) violations.push(...checkBarrel(program));
     const references = program ? dependencies(program) : htmlDependencies(file, source);
 
-    const visitEdge = (resolvedFile: string, typeOnly = false) => {
+    const visitEdge = (resolvedFile: string, typeOnly = false, facadeOnly = false) => {
       const to = key(resolvedFile);
-      if (!allowedEdge(from, to, production, typeOnly)) violations.push(`${from} -> ${to}`);
+      if (!allowedEdge(from, to, production, typeOnly, facadeOnly)) violations.push(`${from} -> ${to}`);
       else if (to.startsWith('../')) violations.push(`${from} -> external file ${resolvedFile}`);
       else if (!to.startsWith('node_modules/') && isSource(resolvedFile)) queue.push(resolvedFile);
     };
@@ -272,7 +299,7 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
       const id = barePath(reference.id).replaceAll('\\', '/');
       const fixture = id.startsWith('/') ? resolve(root, `.${id}`) : resolve(dirname(file), id);
       if (fixtures.has(key(fixture))) {
-        visitEdge(fixture, reference.typeOnly);
+        visitEdge(fixture, reference.typeOnly, reference.facadeOnly);
         continue;
       }
       const result = await resolver.resolveId(id, normalizePath(file));
@@ -281,7 +308,7 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
         violations.push(`${from}: unresolved module ${reference.id}`);
         continue;
       }
-      visitEdge(realpathSync(barePath(result.id)), reference.typeOnly);
+      visitEdge(realpathSync(barePath(result.id)), reference.typeOnly, reference.facadeOnly);
     }
   }
   return violations;
@@ -420,12 +447,55 @@ describe('A06 hand architecture import and export boundaries', () => {
     expect(exportedFunctions).toEqual(['createHandFlowRuntimeHost']);
   });
 
-  it('limits the application Context module to a type-only dependency on the coordinator', async () => {
+  it('keeps the Context away from the coordinator and gives App and Context only the lifecycle facade type', async () => {
     const fixtures = new Map([
-      [appHandRuntime, "import { createHandFlowRuntimeHost } from '../domain/hand/HandFlowCoordinator';"],
+      [appHandRuntime, `import type { HandFlowRuntimeHost } from '../domain/hand/HandFlowCoordinator';
+        import type { ChallengeHandLifecycleFacade } from './challenge-hand-lifecycle.ts';`],
+      [appComponent, "import type { SettlementCommitReceiptPort } from './challenge-hand-lifecycle.ts';"],
+      [challengeLifecycle, ''],
     ]);
-    expect(await auditGraph(vite, true, ['Src/app/hand-flow-runtime.ts'], fixtures)).toEqual([
+    expect(await auditGraph(vite, true, ['Src/app/hand-flow-runtime.ts', 'Src/app/App.tsx'], fixtures)).toEqual([
       `${appHandRuntime} -> ${handCoordinator}`,
+      `${appComponent} -> ${challengeLifecycle}`,
+    ]);
+  });
+
+  it.each(['src/presentation/table.ts', 'src/ai/decision.ts', 'src/workers/ai.ts'])(
+    'rejects direct, barrel, and dynamic access to trusted lifecycle modules from %s', async (consumer) => {
+      const barrel = 'src/shared/settlement.ts';
+      const fixtures = new Map([
+        [consumer, `import '../app/challenge-hand-lifecycle.ts'; import '../shared/settlement.ts';
+          import('../app/challenge-hand-lifecycle.ts'); import('../domain/hand/TerminalSettlement.ts');`],
+        [barrel, "export * from '../app/approved-rule-profile.ts'; export * from '../app/terminal-settlement-runtime.ts';"],
+        [challengeLifecycle, ''],
+        [terminalRuntime, ''],
+        [terminalSettlement, ''],
+      ]);
+      expect(await auditGraph(vite, true, [consumer], fixtures)).toEqual([
+        `${consumer} -> ${challengeLifecycle}`,
+        `${consumer} -> ${challengeLifecycle}`,
+        `${consumer} -> ${terminalSettlement}`,
+        `${barrel} -> ${approvedRuleProfile}`,
+        `${barrel} -> ${terminalRuntime}`,
+      ]);
+    },
+  );
+
+  it('rejects internal use of the Host factory from C and access to the production registry from main', async () => {
+    const fixtures = new Map([
+      [appEntry, "import './app/approved-rule-profile.ts';"],
+      [challengeLifecycle, "import { createHandFlowRuntimeHost } from '../domain/hand/HandFlowCoordinator';"],
+      [terminalRuntime, "import { createHandFlowRuntimeHost } from '../domain/hand/HandFlowCoordinator';"],
+      [terminalSettlement, "import { createHandFlowRuntimeHost } from './HandFlowCoordinator';"],
+    ]);
+    expect(await auditGraph(vite, true, [
+      'Src/main.tsx', 'Src/app/challenge-hand-lifecycle.ts', 'Src/app/terminal-settlement-runtime.ts',
+      'Src/domain/hand/TerminalSettlement.ts',
+    ], fixtures)).toEqual([
+      `${appEntry} -> ${approvedRuleProfile}`,
+      `${challengeLifecycle} -> ${handCoordinator}`,
+      `${terminalRuntime} -> ${handCoordinator}`,
+      `${terminalSettlement} -> ${handCoordinator}`,
     ]);
   });
 });

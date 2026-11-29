@@ -1,5 +1,6 @@
 import { render } from 'preact';
 import { App } from './app/App';
+import { createChallengeHandLifecycle } from './app/challenge-hand-lifecycle';
 import { createHandFlowRuntimeHost } from './domain/hand/HandFlowCoordinator';
 import './presentation/styles/base.css';
 
@@ -10,5 +11,6 @@ if (!root) {
 }
 
 const handFlowRuntimeHost = createHandFlowRuntimeHost();
-render(<App handFlowRuntimeHost={handFlowRuntimeHost} />, root);
+const lifecycle = createChallengeHandLifecycle(handFlowRuntimeHost);
+render(<App handFlowRuntime={lifecycle.facade} />, root);
 

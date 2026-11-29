@@ -1,13 +1,11 @@
 import { createContext } from 'preact';
 import { useContext } from 'preact/hooks';
-import type { HandFlowRuntimeHost } from '../domain/hand/HandFlowCoordinator';
+import type { ChallengeHandLifecycleFacade } from './challenge-hand-lifecycle';
 
-export type { HandFlowRuntimeHost };
+export const HandFlowRuntimeContext = createContext<ChallengeHandLifecycleFacade | undefined>(undefined);
 
-export const HandFlowRuntimeContext = createContext<HandFlowRuntimeHost | undefined>(undefined);
-
-export function useHandFlowRuntimeHost(): HandFlowRuntimeHost {
-  const host = useContext(HandFlowRuntimeContext);
-  if (!host) throw new Error('The application hand flow runtime Host is missing.');
-  return host;
+export function useHandFlowRuntime(): ChallengeHandLifecycleFacade {
+  const runtime = useContext(HandFlowRuntimeContext);
+  if (!runtime) throw new Error('The application hand flow runtime is missing.');
+  return runtime;
 }
