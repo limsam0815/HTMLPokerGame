@@ -1,4 +1,5 @@
 import type { BettingActionType, BettingStreet } from '../betting';
+import { getFundingCommitBridge } from '../funding/FundingCommitBridge';
 import { calculatePotStructure, SettlementError } from '../settlement';
 import type { PlayerId, PhysicalSeatId, SeatMap } from '../seat-map';
 import {
@@ -17,6 +18,7 @@ import {
   type FlowSnapshot,
   type FundingAdapter,
   type HandSessionOptions,
+  type OpenFacade,
   type RegisteredSeatTarget,
   type StreetCommandKind,
   type TrustedSeatBinding,
@@ -189,7 +191,8 @@ interface PendingDecision {
 interface CompletedDecision {
   readonly endpoint: object;
   readonly selection: TableActionSelection;
-  readonly proposal: ActionProposal;
+  readonly permit: ExecutionPermit;
+  readonly result: Extract<CommandResult, { ok: true }>;
 }
 
 interface EndpointRecord {
@@ -201,7 +204,23 @@ interface OpenedHand {
   readonly flow: HandFlowAccess;
   readonly publicAccess: PublicHandAccess;
   readonly scope: ExecutionScope;
-  readonly openingStatus: HandFlowStatus;
+  readonly grant: CommittedBlindsGrant;
+  readonly opening: { readonly ok: true; readonly status: HandFlowStatus };
+}
+
+interface CoordinatorRoot {
+  readonly revision: number;
+  readonly pendingByEndpoint: ReadonlyMap<object, PendingDecision>;
+  readonly completedByRequest: ReadonlyMap<string, CompletedDecision>;
+  readonly completedStreetCommands: ReadonlyMap<number, StreetCommand>;
+  readonly opened?: OpenedHand;
+  readonly activeBinding?: { readonly flow: HandFlowAccess; readonly dispose: () => void };
+  readonly closed: boolean;
+  readonly presentationReadyCursor?: EventCursor;
+  readonly handoff?: TerminalHandOff;
+  readonly handoffFailure?: string;
+  readonly handoffFailureReported?: boolean;
+  readonly handoffDelivered?: boolean;
 }
 
 let nextRequestSequence = 0;
@@ -294,6 +313,16 @@ function makeTerminalHandoff(snapshot: FlowSnapshot): TerminalHandOff {
     throw new Error('Invalid showdown hand.');
   }
   return Object.freeze({ ...base, kind: 'ShowdownReady' });
+}
+
+function prepareTerminal(snapshot: FlowSnapshot): Pick<CoordinatorRoot, 'handoff' | 'handoffFailure'> | undefined {
+  if (snapshot.health !== 'ACTIVE' ||
+      (snapshot.next !== 'UncontestedWin' && snapshot.next !== 'ReadyToSettle')) return undefined;
+  try {
+    return { handoff: makeTerminalHandoff(snapshot) };
+  } catch (error) {
+    return { handoffFailure: error instanceof SettlementError ? error.code : 'INVALID_ELIGIBILITY' };
+  }
 }
 
 function rejected(code: CommandErrorCode): CommandResult {
@@ -389,7 +418,12 @@ export function createHandFlowRuntimeHost(): HandFlowRuntimeHost {
       }
       if (runtime.openingKeys.has(openingKey)) throw new TypeError('Duplicate opening key for this challenge.');
       runtime.openingKeys.add(openingKey);
-      return createHandFlowCoordinator(options, runtime.composition, () => reserveEndpoints(endpoints));
+      try {
+        return createHandFlowCoordinator(options, runtime.composition, () => reserveEndpoints(endpoints));
+      } catch (error) {
+        runtime.openingKeys.delete(openingKey);
+        throw error;
+      }
     },
   });
 }
@@ -410,32 +444,49 @@ function createHandFlowCoordinator(
     } satisfies RegisteredSeatTarget);
     return Object.freeze({ spec, endpointGrant });
   }));
-  const pendingByEndpoint = new Map<object, PendingDecision>();
-  const completedByRequest = new Map<string, CompletedDecision>();
-  const completedStreetCommands = new Map<number, StreetCommand>();
+  const coordinatorCell = Object.seal<{ current: CoordinatorRoot }>({
+    current: Object.freeze({
+      revision: 0, closed: false, pendingByEndpoint: new Map(),
+      completedByRequest: new Map(), completedStreetCommands: new Map(),
+    }),
+  });
+  const funding = getFundingCommitBridge(options.funding);
+  const runtime = Object.freeze({});
+  if (funding && !funding.registerRuntime(composition.factoryScope, runtime, openingKey,
+    coordinatorCell, () => coordinatorCell.current.revision)) {
+    throw new TypeError('Funding rejected the coordinator identity.');
+  }
   const openingScope: ExecutionScope = Object.freeze({ kind: 'opening', openingKey });
-  let opened: OpenedHand | undefined;
-  let closed = false;
   let committing = false;
-  let presentationReadyCursor: EventCursor | undefined;
-  let handoff: TerminalHandOff | undefined;
-  let failedHandoff = false;
-  let handoffDelivered = false;
-  let activeBinding: { readonly flow: HandFlowAccess; readonly dispose: () => void } | undefined;
+
+  function candidate(base: CoordinatorRoot, fields: Partial<CoordinatorRoot>): CoordinatorRoot {
+    return Object.freeze({ ...base, ...fields, revision: base.revision + 1 });
+  }
+
+  function replace(fields: Partial<CoordinatorRoot>): void {
+    coordinatorCell.current = candidate(coordinatorCell.current, fields);
+  }
 
   const lifecycle: HandFlowLifecycleRequests = Object.freeze({
     requestOpeningPermit: () => composition.execution.current(openingScope)?.epoch,
     beginOpening: () => {
-      if (closed) throw new Error('The hand flow is closed.');
+      if (coordinatorCell.current.closed) throw new Error('The hand flow is closed.');
       return composition.execution.issue(openingScope).epoch;
     },
     revokeOpening: () => composition.execution.revoke(openingScope),
-    requestHandPermit: () => opened ? composition.execution.current(opened.scope)?.epoch : undefined,
+    requestHandPermit: () => {
+      const { opened } = coordinatorCell.current;
+      return opened ? composition.execution.current(opened.scope)?.epoch : undefined;
+    },
     beginHand: () => {
+      const { opened, closed } = coordinatorCell.current;
       if (!opened || closed) throw new Error('The hand must be open before hand execution can begin.');
       return composition.execution.issue(opened.scope).epoch;
     },
-    revokeHand: () => { if (opened) composition.execution.revoke(opened.scope); },
+    revokeHand: () => {
+      const { opened } = coordinatorCell.current;
+      if (opened) composition.execution.revoke(opened.scope);
+    },
   });
 
   function reportFailure(kind: HandFlowFailure['kind'], code: string): void {
@@ -456,43 +507,55 @@ function createHandFlowCoordinator(
   }
 
   function inspect(): FlowSnapshot | undefined {
+    const { opened, closed } = coordinatorCell.current;
     if (!opened || closed) return undefined;
     const result = opened.flow.inspect();
     if (!result.ok) {
-      closed = true;
-      pendingByEndpoint.clear();
+      replace({ closed: true, pendingByEndpoint: new Map() });
+      funding?.retireRuntime(runtime);
       return undefined;
     }
     return result.value;
   }
 
   function terminalHandoff(snapshot: FlowSnapshot): TerminalHandOff | undefined {
-    if (snapshot.health !== 'ACTIVE' || failedHandoff ||
+    if (snapshot.health !== 'ACTIVE' ||
         (snapshot.next !== 'UncontestedWin' && snapshot.next !== 'ReadyToSettle')) return undefined;
-    if (handoff) return handoff;
-    try {
-      handoff = makeTerminalHandoff(snapshot);
-      return handoff;
-    } catch (error) {
-      failedHandoff = true;
-      reportFailure('handoff', error instanceof SettlementError ? error.code : 'INVALID_ELIGIBILITY');
-      return undefined;
+    const current = coordinatorCell.current;
+    const terminal = current.handoff || current.handoffFailure ? current : prepareTerminal(snapshot);
+    if (!terminal) return undefined;
+    if (terminal.handoffFailure && !current.handoffFailureReported) {
+      replace({ handoffFailure: terminal.handoffFailure, handoffFailureReported: true });
+      reportFailure('handoff', terminal.handoffFailure);
+    } else if (terminal.handoff && !current.handoff) {
+      replace({ handoff: terminal.handoff });
     }
+    return terminal.handoff;
   }
 
   function refreshTerminal(snapshot: FlowSnapshot): void {
     const terminal = terminalHandoff(snapshot);
-    if (!terminal || !options.requestTerminal || handoffDelivered) return;
-    handoffDelivered = true;
+    if (!terminal || !options.requestTerminal || coordinatorCell.current.handoffDelivered) return;
+    replace({ handoffDelivered: true });
     try {
       options.requestTerminal(terminal);
     } catch {
-      handoffDelivered = false;
+      if (!coordinatorCell.current.closed) replace({ handoffDelivered: false });
       reportFailure('handoff', 'DELIVERY_UNCONFIRMED');
     }
   }
 
-  function acceptReply(endpoint: object, requestId: string, selection: TableActionSelection): CommandResult {
+  function removePending(pending: PendingDecision): void {
+    const { pendingByEndpoint } = coordinatorCell.current;
+    if (pendingByEndpoint.get(pending.endpoint) !== pending) return;
+    const remaining = new Map(pendingByEndpoint);
+    remaining.delete(pending.endpoint);
+    replace({ pendingByEndpoint: remaining });
+  }
+
+  function acceptReply(endpoint: object, requestId: string, selection: TableActionSelection, worker = false): CommandResult {
+    const base = coordinatorCell.current;
+    const { opened, closed, completedByRequest, pendingByEndpoint } = base;
     if (!opened || closed) return rejected('UNAUTHORIZED');
     if (committing) return rejected('COMMIT_CONFLICT');
     const port = composition.resolveActiveSeatPort(endpoint);
@@ -503,10 +566,14 @@ function createHandFlowCoordinator(
       if (replay.selection.actionType !== selection.actionType || replay.selection.targetTo_u !== selection.targetTo_u) {
         return rejected('IDEMPOTENCY_CONFLICT');
       }
-      return port.applyAction(replay.proposal);
+      if (funding && (worker || composition.execution.current(opened.scope)?.permit !== replay.permit)) {
+        return rejected('STALE_EXECUTION_PERMIT');
+      }
+      return replay.result;
     }
     const pending = pendingByEndpoint.get(endpoint);
     if (!pending || pending.requestId !== requestId) return rejected('UNAUTHORIZED');
+    if (funding && !funding.allowsAction(runtime, pending.expected.sessionKey)) return rejected('MATCH_NOT_RUNNING');
     const normalized = normalizeSelection(pending.envelope, selection);
     if (!normalized) return rejected('ACTION_NOT_AVAILABLE');
     const proposal: ActionProposal = Object.freeze({
@@ -517,15 +584,33 @@ function createHandFlowCoordinator(
       actionType: normalized.actionType,
       targetTo_u: normalized.targetTo_u,
     });
-    const result = writeToOwner(() => port.applyAction(proposal, pending.permit));
+    const prepare = (result: Extract<CommandResult, { ok: true }>, snapshot?: FlowSnapshot) => {
+      if (coordinatorCell.current !== base || (funding &&
+          (composition.execution.current(opened.scope)?.permit !== pending.permit ||
+            !funding.allowsAction(runtime, pending.expected.sessionKey)))) return undefined;
+      const remaining = new Map(pendingByEndpoint);
+      remaining.delete(endpoint);
+      const completed = new Map(completedByRequest);
+      completed.set(requestId, Object.freeze({ endpoint, selection, permit: pending.permit,
+        result: Object.freeze({ ...result, duplicate: true }) }));
+      const next = candidate(base, {
+        pendingByEndpoint: remaining, completedByRequest: completed, ...(snapshot && prepareTerminal(snapshot)),
+      });
+      return Object.freeze({ cell: coordinatorCell, base, next });
+    };
+    const result = writeToOwner(() => funding
+      ? port.applyAction(proposal, pending.permit, { runtime, prepare })
+      : port.applyAction(proposal, pending.permit));
     if (result.ok) {
-      pendingByEndpoint.delete(endpoint);
-      completedByRequest.set(requestId, Object.freeze({ endpoint, selection, proposal }));
+      if (!funding) {
+        const prepared = prepare(result);
+        if (prepared) coordinatorCell.current = prepared.next;
+      }
       const updated = inspect();
       if (updated) refreshTerminal(updated);
     } else if (result.severity === 'fatal' || result.code === 'STALE_EXECUTION_PERMIT' ||
         result.code === 'MATCH_NOT_RUNNING' || result.code === 'STALE_STATE') {
-      pendingByEndpoint.delete(endpoint);
+      removePending(pending);
     }
     return result;
   }
@@ -536,6 +621,7 @@ function createHandFlowCoordinator(
       const { endpoint } = spec;
       let attached = true;
       const listener: WorkerListener = (event) => {
+        const { opened, closed } = coordinatorCell.current;
         if (!attached || !opened || closed || event.currentTarget !== endpoint) return;
         const data = event.data;
         const requestId = typeof data === 'object' && data !== null && 'requestId' in data
@@ -546,7 +632,7 @@ function createHandFlowCoordinator(
           reportFailure('endpoint', reply.code);
           return;
         }
-        const result = acceptReply(endpoint, reply.value.requestId, reply.value.selection);
+        const result = acceptReply(endpoint, reply.value.requestId, reply.value.selection, true);
         if (!result.ok) reportFailure('command', result.code);
       };
       // An adapter can attach a listener before throwing.
@@ -559,8 +645,9 @@ function createHandFlowCoordinator(
   }
 
   function openBinding(grant: CommittedBlindsGrant, bindings: readonly TrustedSeatBinding[]) {
+    const base = coordinatorCell.current;
     const permit = composition.execution.current(openingScope)?.permit;
-    if (activeBinding) return composition.factory.open(grant, bindings, permit);
+    if (base.activeBinding) return composition.factory.open(grant, bindings, permit);
     if (!permit) return { ok: false as const, code: 'MATCH_NOT_RUNNING' };
     const release = reserveEndpoints();
     if (!release) return { ok: false as const, code: 'ENDPOINT_IN_USE' };
@@ -575,22 +662,51 @@ function createHandFlowCoordinator(
       }
       release();
     };
+    const prepare = (facade: OpenFacade, snapshot: FlowSnapshot) => {
+      if (coordinatorCell.current !== base || (funding && composition.execution.current(openingScope)?.permit !== permit)) {
+        return undefined;
+      }
+      const opened: OpenedHand = Object.freeze({
+        flow: facade.flow,
+        publicAccess: facade.publicAccess,
+        grant,
+        scope: Object.freeze({ kind: 'hand', sessionKey: snapshot.version.sessionKey, handId: snapshot.version.handId }),
+        opening: Object.freeze({ ok: true, status: statusOf(snapshot) }),
+      });
+      const next = candidate(base, {
+        opened, activeBinding: Object.freeze({ flow: facade.flow, dispose }), ...prepareTerminal(snapshot),
+      });
+      return Object.freeze({ cell: coordinatorCell, base, next });
+    };
     try {
       try {
         installWorkerListeners(detachListeners);
       } catch {
         return { ok: false as const, code: 'WORKER_LISTENER_INSTALL_FAILED' };
       }
-      const result = composition.factory.open(grant, bindings, permit);
-      if (result.ok) activeBinding = { flow: result.facade.flow, dispose };
+      const result = funding
+        ? composition.factory.open(grant, bindings, permit, { runtime, prepare })
+        : composition.factory.open(grant, bindings, permit);
+      if (result.ok && !funding) {
+        const snapshot = result.facade.flow.inspect();
+        if (!snapshot.ok) return { ok: false as const, code: snapshot.code };
+        const prepared = prepare(result.facade, snapshot.value);
+        if (!prepared) return { ok: false as const, code: 'OPEN_CONFLICT' };
+        coordinatorCell.current = prepared.next;
+      }
       return result;
     } finally {
-      if (!activeBinding) dispose();
+      if (coordinatorCell.current.activeBinding?.dispose !== dispose) dispose();
     }
   }
 
   function open(grant: CommittedBlindsGrant) {
-    if (closed || committing) return Object.freeze({ ok: false as const, code: 'OPEN_CONFLICT' });
+    const base = coordinatorCell.current;
+    if (base.closed || committing) return Object.freeze({ ok: false as const, code: 'OPEN_CONFLICT' });
+    if (funding && base.opened) {
+      return grant === base.opened.grant ? base.opened.opening
+        : Object.freeze({ ok: false as const, code: 'IDEMPOTENCY_CONFLICT' });
+    }
     const bindings: readonly TrustedSeatBinding[] = endpointRecords.map(({ spec, endpointGrant }) => Object.freeze({
       seatId: spec.seatId,
       playerId: spec.playerId,
@@ -602,19 +718,11 @@ function createHandFlowCoordinator(
       reportFailure('opening', result.code);
       return Object.freeze({ ok: false as const, code: result.code });
     }
-    if (opened) return Object.freeze({ ok: true as const, status: opened.openingStatus });
-    const version = result.facade.flow.inspect();
-    if (!version.ok) return Object.freeze({ ok: false as const, code: version.code });
-    const status = statusOf(version.value);
-    opened = Object.freeze({
-      flow: result.facade.flow,
-      publicAccess: result.facade.publicAccess,
-      scope: Object.freeze({ kind: 'hand', sessionKey: version.value.version.sessionKey,
-        handId: version.value.version.handId }),
-      openingStatus: status,
-    });
-    refreshTerminal(version.value);
-    return Object.freeze({ ok: true as const, status });
+    const opened = coordinatorCell.current.opened;
+    if (!opened) return Object.freeze({ ok: false as const, code: 'OPEN_CONFLICT' });
+    const initial = inspect();
+    if (!base.opened && initial) refreshTerminal(initial);
+    return opened.opening;
   }
 
   function getStatus(): HandFlowStatus {
@@ -624,6 +732,7 @@ function createHandFlowCoordinator(
   }
 
   function readPublic(): PublicHandView {
+    const { opened, closed } = coordinatorCell.current;
     if (!opened || closed) throw new Error('The hand flow is not active.');
     const result = opened.publicAccess.read();
     if (!result.ok) throw new Error(`Public hand read failed: ${result.code}`);
@@ -631,6 +740,7 @@ function createHandFlowCoordinator(
   }
 
   function uiAccess(endpoint: object) {
+    const { opened, closed } = coordinatorCell.current;
     const endpointRecord = endpointRecords.find(({ spec }) => spec.endpoint === endpoint && spec.kind === 'human');
     const port = endpointRecord && composition.resolveActiveSeatPort(endpoint);
     if (!port || !opened || closed) return undefined;
@@ -638,6 +748,7 @@ function createHandFlowCoordinator(
   }
 
   function readEvents(after: EventCursor | null) {
+    const { opened, closed } = coordinatorCell.current;
     if (!opened || closed) return Object.freeze({ ok: false as const, code: 'SESSION_CLOSED' as const });
     const result = opened.publicAccess.readEvents(after);
     return result.ok
@@ -651,6 +762,7 @@ function createHandFlowCoordinator(
   }
 
   function createReader(after: EventCursor | null = null): HandEventReader | undefined {
+    const { opened, closed } = coordinatorCell.current;
     if (!opened || closed || !opened.publicAccess.readEvents(after).ok) return undefined;
     return createEventReader(opened.publicAccess, after);
   }
@@ -658,13 +770,16 @@ function createHandFlowCoordinator(
   function markPresentationReady(cursor: EventCursor): boolean {
     const snapshot = inspect();
     if (!snapshot || !sameCursor(cursor, snapshot.cursor)) return false;
-    presentationReadyCursor = snapshot.cursor;
+    if (coordinatorCell.current.presentationReadyCursor !== snapshot.cursor) {
+      replace({ presentationReadyCursor: snapshot.cursor });
+    }
     return true;
   }
 
   function requestDecision(playerId: PlayerId): void {
     if (committing) return;
     const snapshot = inspect();
+    const { opened, presentationReadyCursor, pendingByEndpoint } = coordinatorCell.current;
     if (!opened || !snapshot || snapshot.next !== 'AwaitAction' || snapshot.health !== 'ACTIVE' ||
         snapshot.betting.currentActorId !== playerId || !presentationReadyCursor ||
         !sameCursor(presentationReadyCursor, snapshot.cursor)) return;
@@ -689,13 +804,15 @@ function createHandFlowCoordinator(
       permit,
       envelope: decision.envelope,
     });
-    pendingByEndpoint.set(endpoint.spec.endpoint, pending);
+    const registered = new Map(pendingByEndpoint);
+    registered.set(endpoint.spec.endpoint, pending);
+    replace({ pendingByEndpoint: registered });
     const request = Object.freeze({ requestId, actions: decisionOptions(decision.envelope) });
     if (endpoint.spec.kind === 'ai') {
       try {
         endpoint.spec.postMessage(createWorkerDecisionRequest(requestId, view.value, decision.envelope, snapshot.betting));
       } catch {
-        pendingByEndpoint.delete(endpoint.spec.endpoint);
+        removePending(pending);
         reportFailure('endpoint', 'WORKER_POST_FAILED');
       }
       return;
@@ -703,7 +820,7 @@ function createHandFlowCoordinator(
     try {
       endpoint.spec.postHumanDecision(request);
     } catch {
-      pendingByEndpoint.delete(endpoint.spec.endpoint);
+      removePending(pending);
       reportFailure('endpoint', 'HUMAN_DECISION_DELIVERY_FAILED');
     }
   }
@@ -711,6 +828,7 @@ function createHandFlowCoordinator(
   function advance(after?: EventCursor): CommandResult | undefined {
     if (committing) return rejected('COMMIT_CONFLICT');
     const snapshot = inspect();
+    const { opened, completedStreetCommands, presentationReadyCursor } = coordinatorCell.current;
     if (!opened || !snapshot) return undefined;
     if (after !== undefined) {
       if (after.sessionKey !== snapshot.cursor.sessionKey) return rejected('STALE_STATE');
@@ -736,8 +854,9 @@ function createHandFlowCoordinator(
     const { flow } = opened;
     const result = writeToOwner(() => flow.advance(command, permitRecord.permit));
     if (result.ok) {
-      pendingByEndpoint.clear();
-      completedStreetCommands.set(snapshot.cursor.seq, command);
+      const completed = new Map(completedStreetCommands);
+      completed.set(snapshot.cursor.seq, command);
+      replace({ pendingByEndpoint: new Map(), completedStreetCommands: completed });
       const updated = inspect();
       if (updated) refreshTerminal(updated);
     } else {
@@ -773,16 +892,17 @@ function createHandFlowCoordinator(
   }
 
   function revoke(): boolean {
+    const { opened, closed, activeBinding } = coordinatorCell.current;
     if (closed || (!opened && committing)) return false;
     if (activeBinding && !composition.factory.revoke(activeBinding.flow).ok) return false;
-    closed = true;
-    pendingByEndpoint.clear();
-    completedByRequest.clear();
-    completedStreetCommands.clear();
+    replace({
+      closed: true, activeBinding: undefined, pendingByEndpoint: new Map(),
+      completedByRequest: new Map(), completedStreetCommands: new Map(),
+    });
+    funding?.retireRuntime(runtime);
     if (opened) composition.execution.revoke(opened.scope);
     composition.execution.revoke(openingScope);
     activeBinding?.dispose();
-    activeBinding = undefined;
     return true;
   }
 

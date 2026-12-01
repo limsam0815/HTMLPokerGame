@@ -11,6 +11,7 @@ import {
   type LegalEnvelope,
 } from '../betting';
 import type { RandomSource } from '../cards';
+import { getFundingCommitBridge, type FundingCommitBridge } from '../funding/FundingCommitBridge';
 import type { PositionSnapshot } from '../positions';
 import type { PhysicalSeatId, PlayerId, SeatMap } from '../seat-map';
 import { calculatePotStructure } from '../settlement';
@@ -87,11 +88,15 @@ export interface RegisteredSeatTarget extends Omit<TrustedSeatBinding, 'endpoint
 export interface BoundSeatPort {
   readonly view: PlayerHandAccess;
   inspectDecision(permit: ExecutionPermit): DecisionResult;
-  applyAction(proposal: ActionProposal, permit?: ExecutionPermit): CommandResult;
+  applyAction<T extends object>(
+    proposal: ActionProposal, permit?: ExecutionPermit, joint?: JointAction<T>,
+  ): CommandResult;
 }
 
 export interface HandSessionFactory {
-  open(blinds: CommittedBlindsGrant, bindings: readonly TrustedSeatBinding[], permit?: ExecutionPermit): OpenResult;
+  open<T extends object>(
+    blinds: CommittedBlindsGrant, bindings: readonly TrustedSeatBinding[], permit?: ExecutionPermit, joint?: JointOpening<T>,
+  ): OpenResult;
   revoke(flow: HandFlowAccess): RevokeResult;
 }
 
@@ -193,9 +198,27 @@ export type CommandErrorCode = Exclude<BettingErrorCode, 'DUPLICATE_CONFLICT'> |
   | 'COMMIT_CONFLICT' | 'FOLDED';
 
 export type CommandResult =
-  | { readonly ok: true; readonly duplicate: boolean; readonly receipt: CommandReceipt }
+  | SuccessfulCommand
   | { readonly ok: false; readonly phase: 'prepare' | 'commit';
       readonly code: CommandErrorCode; readonly severity: 'rejected' | 'fatal' };
+
+type SuccessfulCommand = { readonly ok: true; readonly duplicate: boolean; readonly receipt: CommandReceipt };
+
+export interface CoordinatorPublication<T extends object> {
+  readonly cell: { current: T };
+  readonly base: T;
+  readonly next: T;
+}
+
+export interface JointOpening<T extends object> {
+  readonly runtime: object;
+  prepare(facade: OpenFacade, snapshot: FlowSnapshot): CoordinatorPublication<T> | undefined;
+}
+
+export interface JointAction<T extends object> {
+  readonly runtime: object;
+  prepare(result: SuccessfulCommand, snapshot: FlowSnapshot): CoordinatorPublication<T> | undefined;
+}
 
 export interface HandSessionOptions {
   readonly challengeId: string;
@@ -282,7 +305,7 @@ function commandRejected(
   return Object.freeze({ ok: false, code, phase, severity });
 }
 
-function commandSucceeded(receipt: CommandReceipt, duplicate: boolean): CommandResult {
+function commandSucceeded(receipt: CommandReceipt, duplicate: boolean): SuccessfulCommand {
   return Object.freeze({ ok: true, receipt, duplicate });
 }
 
@@ -494,39 +517,67 @@ interface DecisionRecord {
 interface PreparedWrite {
   readonly base: CommittedRoot;
   readonly root: CommittedRoot;
-  readonly success: CommandResult;
+  readonly success: SuccessfulCommand;
   readonly permit: ExecutionPermit;
   readonly epoch: ExecutionEpoch;
+  readonly actionFunding?: {
+    readonly check: ActionFundingCheck;
+    readonly actionType: BettingActionType;
+    readonly targetTo_u?: number;
+  };
 }
 
 type PreparationResult = { readonly ok: true; readonly candidate: PreparedWrite }
   | { readonly ok: false; readonly failure: CommandResult };
+
+function flowSnapshot(root: CommittedRoot, frozen: boolean): FlowSnapshot {
+  return Object.freeze({
+    version: root.version,
+    health: frozen ? 'FROZEN' : 'ACTIVE',
+    hand: root.hand.view,
+    betting: bettingProjection(root.betting),
+    next: root.next,
+    cursor: root.cursor,
+  });
+}
+
+function fundingVersion(root: CommittedRoot) {
+  return Object.freeze({ ...root.version, seatMapVersion: root.hand.view.positionSnapshot.seatMapVersion });
+}
+
+const observedOwnerRoots = new WeakMap<object, number>();
+let nextObservedOwnerRoot = 0;
+
+function observeOwnerRoot(root: object, version?: VersionStamp) {
+  let rootId = observedOwnerRoots.get(root);
+  if (rootId === undefined) {
+    rootId = ++nextObservedOwnerRoot;
+    observedOwnerRoots.set(root, rootId);
+  }
+  return Object.freeze({
+    rootId, handRevision: version?.handRevision ?? 0, bettingRevision: version?.bettingRevision ?? 0,
+  });
+}
 
 function createOwner(
   initial: CommittedRoot,
   funding: FundingAdapter,
   isActive: () => boolean,
   currentPermit: () => PermitRecord | undefined,
+  bridge: FundingCommitBridge | undefined,
+  factoryScope: object,
 ) {
-  let current = initial;
+  let ownerCurrent = initial;
   let frozen = false;
   let issuedDecision: DecisionRecord | undefined;
   let decisionSequence = 0;
 
   function inspect(): ReadResult<FlowSnapshot> {
-    const base = current;
-    return readable(Object.freeze({
-      version: base.version,
-      health: frozen ? 'FROZEN' : 'ACTIVE',
-      hand: base.hand.view,
-      betting: bettingProjection(base.betting),
-      next: base.next,
-      cursor: base.cursor,
-    }));
+    return readable(flowSnapshot(ownerCurrent, frozen));
   }
 
   function readPublic() {
-    const base = current;
+    const base = ownerCurrent;
     return readable(Object.freeze({ hand: base.hand.view, cursor: base.cursor }));
   }
 
@@ -544,7 +595,7 @@ function createOwner(
       }
     }
     if (!isActive()) return readRejected('SESSION_CLOSED');
-    const base = current;
+    const base = ownerCurrent;
     if (seq > base.cursor.seq) return readRejected('INVALID_CURSOR');
     return readable(Object.freeze({
       events: Object.freeze(base.events.slice(seq)),
@@ -553,14 +604,14 @@ function createOwner(
   }
 
   function readPlayer(playerId: PlayerId) {
-    return readable(readPlayerHand(current.hand, playerId));
+    return readable(readPlayerHand(ownerCurrent.hand, playerId));
   }
 
   function inspectDecision(
     authorization: BoundSeatPort, playerId: PlayerId, permit: ExecutionPermit,
   ): DecisionResult {
     if (frozen) return Object.freeze({ ok: false, code: 'SESSION_FROZEN' });
-    const base = current;
+    const base = ownerCurrent;
     const player = base.betting.players.find((player) => player.playerId === playerId);
     if (player?.status === 'folded') return Object.freeze({ ok: false, code: 'FOLDED' });
     const registered = currentPermit();
@@ -590,12 +641,13 @@ function createOwner(
     base: CommittedRoot, command: NormalizedCommand, permit: ExecutionPermit,
     hand: HandState, betting: BettingState, next: NextStep, mode: BatchMode,
     payloads: readonly HandEventPayload[],
+    actionFunding?: PreparedWrite['actionFunding'],
   ): PreparationResult {
     if (betting.ruleRevision !== base.version.ruleRevision) throw new PreparationFailure('INVARIANT_VIOLATION');
     const { root, receipt } = prepareRoot(base, base.version.sessionKey, hand, betting, next, mode,
       command.id, payloads, command);
     return { ok: true, candidate: Object.freeze({
-      base, root, permit, epoch: command.epoch,
+      base, root, permit, epoch: command.epoch, actionFunding,
       success: commandSucceeded(receipt, false),
     }) };
   }
@@ -638,10 +690,12 @@ function createOwner(
       sessionKey: base.version.sessionKey, handId: base.version.handId,
       bettingBase: base.betting, bettingNext: result.state, actorId, actionId, paid_u,
     });
-    const proof = funding.prepareActionCheck(check);
-    if (!proof.ok || !isObject(proof.value)) throw new PreparationFailure('INVALID_FUNDING_STATE');
-    const verification = funding.verifyActionCheck(proof.value, check);
-    if (!verification.ok || verification.value !== true) throw new PreparationFailure('INVALID_FUNDING_STATE');
+    if (!bridge) {
+      const proof = funding.prepareActionCheck(check);
+      if (!proof.ok || !isObject(proof.value)) throw new PreparationFailure('INVALID_FUNDING_STATE');
+      const verification = funding.verifyActionCheck(proof.value, check);
+      if (!verification.ok || verification.value !== true) throw new PreparationFailure('INVALID_FUNDING_STATE');
+    }
     const publicAction = Object.freeze({
       actionId, actorId, actionType, paid_u, resultingContribution_u, resultingPlayerStatus,
       revision, roundStatus, endReason,
@@ -649,32 +703,74 @@ function createOwner(
     return storeCandidate(base, command, permit, base.hand, result.state,
       authoritativeRoute(base.hand, result.state), 'Action', [
         Object.freeze({ type: 'ActionCommitted', action: publicAction }),
-      ]);
+      ], bridge && Object.freeze({ check, actionType, targetTo_u: action.targetTo_u }));
   }
 
-  function commit(candidate: PreparedWrite): CommandResult {
+  function verifyOwner(candidate: PreparedWrite): CommandResult | undefined {
     if (!isActive()) return commandRejected('SESSION_CLOSED', 'commit');
     const { base } = candidate;
-    if (frozen || current !== base || current.betting !== base.betting ||
-        current.hand.view.positionSnapshot !== base.hand.view.positionSnapshot ||
-        !matchesVersion(current.version, base.version)) {
+    if (frozen || ownerCurrent !== base || ownerCurrent.betting !== base.betting ||
+        ownerCurrent.hand.view.positionSnapshot !== base.hand.view.positionSnapshot ||
+        !matchesVersion(ownerCurrent.version, base.version)) {
       return commandRejected('COMMIT_CONFLICT', 'commit');
     }
     const failure = permitFailure(currentPermit(), candidate.permit, candidate.epoch);
     if (failure !== undefined) return commandRejected(failure, 'commit');
-    current = candidate.root;
-    return candidate.success;
   }
 
-  function handleCommand(
+  function commit<T extends object>(candidate: PreparedWrite, joint?: JointAction<T>): CommandResult {
+    const ownerFailure = verifyOwner(candidate);
+    if (ownerFailure) return ownerFailure;
+    const { actionFunding, root: nextOwnerRoot, success } = candidate;
+    if (!actionFunding) {
+      ownerCurrent = nextOwnerRoot;
+      return success;
+    }
+    if (!bridge || !joint) return commandRejected('UNAUTHORIZED', 'commit');
+
+    let fundingCandidate: object | undefined;
+    try {
+      fundingCandidate = bridge.prepareAction({
+        ...actionFunding, factoryScope, runtime: joint.runtime, permit: candidate.permit,
+        executionEpoch: candidate.epoch, ownerReceipt: success.receipt,
+        from: fundingVersion(candidate.base), to: fundingVersion(nextOwnerRoot),
+      });
+      if (!fundingCandidate) return commandRejected('INVALID_FUNDING_STATE', 'commit');
+      const coordinator = joint.prepare(success, flowSnapshot(nextOwnerRoot, false));
+      if (!coordinator) return commandRejected('COMMIT_CONFLICT', 'commit');
+      const { cell: coordinatorCell, base: baseCoordinatorRoot, next: nextCoordinatorRoot } = coordinator;
+      const fundingPublication = bridge.validate(fundingCandidate, coordinatorCell);
+      if (!fundingPublication) return commandRejected('INVALID_FUNDING_STATE', 'commit');
+      const failure = verifyOwner(candidate);
+      if (failure) return failure;
+      if (coordinatorCell.current !== baseCoordinatorRoot) return commandRejected('COMMIT_CONFLICT', 'commit');
+      const { cell: fundingCell, nextFundingRoot } = fundingPublication;
+
+      fundingCell.current = nextFundingRoot;
+      ownerCurrent = nextOwnerRoot;
+      coordinatorCell.current = nextCoordinatorRoot;
+      return success;
+    } catch {
+      return commandRejected('COMMIT_CONFLICT', 'commit');
+    } finally {
+      if (fundingCandidate) bridge.discard(fundingCandidate);
+    }
+  }
+
+  function handleCommand<T extends object>(
     command: NormalizedCommand, permit: ExecutionPermit | undefined,
     prepare: (base: CommittedRoot, permit: ExecutionPermit) => PreparationResult,
+    joint?: JointAction<T>,
   ): CommandResult {
     if (!isActive() || command.expected.sessionKey !== initial.version.sessionKey) {
       return commandRejected('UNAUTHORIZED');
     }
     if (command.expected.handId !== initial.version.handId) return commandRejected('HAND_MISMATCH');
-    const base = current;
+    const base = ownerCurrent;
+    if (bridge && joint) {
+      const currentFailure = permitFailure(currentPermit(), permit, command.epoch);
+      if (currentFailure !== undefined) return commandRejected(currentFailure);
+    }
     const prior = base.receipts.find(({ id }) => id === command.id);
     if (prior !== undefined) {
       const same = prior.signature.length === command.signature.length &&
@@ -691,13 +787,13 @@ function createOwner(
       prepared = prepare(base, permit);
     } catch (error) {
       if (!isActive()) return commandRejected('SESSION_CLOSED', 'commit');
-      if (current !== base || frozen) return commandRejected('COMMIT_CONFLICT', 'commit');
+      if (ownerCurrent !== base || frozen) return commandRejected('COMMIT_CONFLICT', 'commit');
       const failure = permitFailure(currentPermit(), permit, command.epoch);
       if (failure !== undefined) return commandRejected(failure, 'commit');
       frozen = true;
       return commandRejected(classifyPreparationFailure(error), 'prepare', 'fatal');
     }
-    return prepared.ok ? commit(prepared.candidate) : prepared.failure;
+    return prepared.ok ? commit(prepared.candidate, joint) : prepared.failure;
   }
 
   function advance(input: StreetCommand, permit?: ExecutionPermit): CommandResult {
@@ -724,9 +820,13 @@ function createOwner(
     });
   }
 
-  function applyAction(
+  function applyAction<T extends object>(
     authorization: BoundSeatPort, playerId: PlayerId, input: ActionProposal, permit?: ExecutionPermit,
+    joint?: JointAction<T>,
   ): CommandResult {
+    if (bridge && (!joint || !bridge.allowsAction(joint.runtime, initial.version.sessionKey))) {
+      return commandRejected('UNAUTHORIZED');
+    }
     let command: NormalizedAction;
     try {
       if ('actorId' in input || 'playerId' in input || 'viewerId' in input || 'seatId' in input) {
@@ -747,10 +847,14 @@ function createOwner(
     } catch {
       return commandRejected('UNAUTHORIZED');
     }
-    return handleCommand(command, permit, (base, activePermit) => prepareAction(base, command, activePermit, authorization));
+    return handleCommand(command, permit, (base, activePermit) => prepareAction(base, command, activePermit, authorization),
+      joint);
   }
 
-  return Object.freeze({ inspect, readPublic, readEvents, readPlayer, inspectDecision, advance, applyAction });
+  return Object.freeze({
+    inspect, readPublic, readEvents, readPlayer, inspectDecision, advance, applyAction,
+    observe: () => observeOwnerRoot(ownerCurrent, ownerCurrent.version),
+  });
 }
 
 interface EndPointRoute {
@@ -776,7 +880,7 @@ interface ActiveBindingGroup {
   readonly signature: readonly (string | number | object)[];
   readonly owner: ReturnType<typeof createOwner>;
   readonly routes: readonly EndPointRoute[];
-  readonly result: OpenResult;
+  readonly result: Extract<OpenResult, { ok: true }>;
 }
 
 interface RevokedBindingGroup {
@@ -854,18 +958,27 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
       !Number.isSafeInteger(bigBlind_u) || smallBlind_u < 1 || bigBlind_u < smallBlind_u) {
     throw new RangeError('Invalid hand session configuration.');
   }
-  const funding = Object.freeze({
-    readCommittedBlinds: options.funding.readCommittedBlinds.bind(options.funding),
-    prepareActionCheck: options.funding.prepareActionCheck.bind(options.funding),
-    verifyActionCheck: options.funding.verifyActionCheck.bind(options.funding),
-  });
+  const originalFunding = options.funding;
   const factoryScope = Object.freeze({});
+  let ownerCurrent: RegistryRoot = Object.freeze([]);
+  const bridge = getFundingCommitBridge(originalFunding);
+  const readOwner = () => {
+    const active = ownerCurrent.find((entry): entry is ActiveBindingGroup => entry.kind === 'active');
+    return active ? active.owner.observe() : observeOwnerRoot(ownerCurrent);
+  };
+  if (bridge && !bridge.registerFactory(factoryScope, challengeId, readOwner)) {
+    throw new TypeError('Invalid funding factory registration.');
+  }
+  const funding = Object.freeze({
+    readCommittedBlinds: originalFunding.readCommittedBlinds.bind(originalFunding),
+    prepareActionCheck: originalFunding.prepareActionCheck.bind(originalFunding),
+    verifyActionCheck: originalFunding.verifyActionCheck.bind(originalFunding),
+  });
   const capabilityBindings = new WeakMap<object, CapabilityBinding>();
   const readingGrants = new WeakSet<object>();
   const openingKeys = new Set<string>();
   const permits = new Map<string, Readonly<{ epoch: number; active?: PermitRecord }>>();
   let registrations: readonly TargetRegistration[] = Object.freeze([]);
-  let registryRoot: RegistryRoot = Object.freeze([]);
 
   const execution: ExecutionAuthority = Object.freeze({
     issue(scope: ExecutionScope): PermitRecord {
@@ -897,7 +1010,7 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
   }
 
   function resolveActiveSeatPort(endpoint: object): BoundSeatPort | undefined {
-    for (const entry of registryRoot) {
+    for (const entry of ownerCurrent) {
       if (entry.kind !== 'active') continue;
       const route = entry.routes.find((route) => route.endpoint === endpoint);
       if (route !== undefined) return route.port;
@@ -910,7 +1023,7 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
   }
 
   function matchingGroup(binding: CapabilityBinding): ActiveBindingGroup | undefined {
-    const entry = resolveGroup(registryRoot, binding.openingKey);
+    const entry = resolveGroup(ownerCurrent, binding.openingKey);
     return entry?.kind === 'active' && entry.group === binding.group ? entry : undefined;
   }
 
@@ -977,10 +1090,13 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
         return owner === undefined ? Object.freeze({ ok: false, code: 'SESSION_CLOSED' })
           : owner.inspectDecision(port, playerId, permit);
       },
-      applyAction(this: unknown, proposal: ActionProposal, permit?: ExecutionPermit): CommandResult {
+      applyAction<T extends object>(
+        this: unknown, proposal: ActionProposal, permit?: ExecutionPermit, joint?: JointAction<T>,
+      ): CommandResult {
         if (!matchesReceiver(this, port, binding)) return commandRejected('UNAUTHORIZED');
         const owner = matchingGroup(binding)?.owner;
-        return owner === undefined ? commandRejected('UNAUTHORIZED') : owner.applyAction(port, playerId, proposal, permit);
+        return owner === undefined ? commandRejected('UNAUTHORIZED')
+          : owner.applyAction(port, playerId, proposal, permit, joint);
       },
     }, binding);
     return port;
@@ -1039,12 +1155,12 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
     const handPermitKey = scopeKey({ kind: 'hand', sessionKey, handId });
     const flowBinding = bindingFor(openingKey, group, 'flow');
     const owner = createOwner(root, funding, () => matchingGroup(flowBinding) !== undefined,
-      () => permits.get(handPermitKey)?.active);
+      () => permits.get(handPermitKey)?.active, bridge, factoryScope);
     const routes = Object.freeze(targets.map(({ target }) => Object.freeze({
       endpoint: target.endpoint,
       port: buildPort(openingKey, group, target.playerId),
     })));
-    const result: OpenResult = Object.freeze({
+    const result: ActiveBindingGroup['result'] = Object.freeze({
       ok: true,
       facade: Object.freeze({
         flow: buildFlow(flowBinding),
@@ -1053,20 +1169,21 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
       }),
     });
     const entry: ActiveBindingGroup = Object.freeze({ kind: 'active', openingKey, group, signature, owner, routes, result });
-    return Object.freeze({ entry, nextRoot: Object.freeze([...base, entry]) });
+    return Object.freeze({ entry, nextRoot: Object.freeze([...base, entry]), initialOwner: root });
   }
 
-  function open(
+  function open<T extends object>(
     grant: CommittedBlindsGrant, bindings: readonly TrustedSeatBinding[], permit?: ExecutionPermit,
+    joint?: JointOpening<T>,
   ): OpenResult {
-    if (!isObject(grant)) return openRejected('UNAUTHORIZED');
+    if (!isObject(grant) || (bridge && !joint)) return openRejected('UNAUTHORIZED');
     if (readingGrants.has(grant)) return openRejected('OPEN_CONFLICT');
     readingGrants.add(grant);
-    const base = registryRoot;
+    const base = ownerCurrent;
     const registrationSnapshot = registrations;
     let reservation: string | undefined;
     try {
-      const proof = funding.readCommittedBlinds(grant, factoryScope);
+      const proof = bridge ? bridge.readOpening(grant, factoryScope) : funding.readCommittedBlinds(grant, factoryScope);
       if (!proof.ok) return openRejected('UNAUTHORIZED');
       const rawFacts = proof.value;
       const { factoryScope: provenFactory, challengeId: provenChallenge, openingKey,
@@ -1090,7 +1207,7 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
           [playerId, streetContribution_u, handContribution_u, remainingStack_u, status]),
         ...targets.map(({ grant }) => grant),
       ]);
-      const existing = resolveGroup(registryRoot, openingKey);
+      const existing = resolveGroup(ownerCurrent, openingKey);
       if (existing?.kind === 'revoked') return openRejected('SESSION_CLOSED');
       if (existing?.kind === 'active') {
         const same = existing.signature.length === signature.length &&
@@ -1101,14 +1218,40 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
       const openingPermit = permits.get(openingPermitKey)?.active;
       const failure = permitFailure(openingPermit, permit);
       if (failure !== undefined || openingPermit === undefined) return openRejected(failure ?? 'MATCH_NOT_RUNNING');
-      const prepared = prepareBindingGroup(base, facts, targets, signature);
+      const { entry, nextRoot: nextOwnerRoot, initialOwner } = prepareBindingGroup(base, facts, targets, signature);
+      if (!bridge || !joint) {
+        if (ownerCurrent !== base || registrations !== registrationSnapshot) return openRejected('OPEN_CONFLICT');
+        const commitFailure = permitFailure(permits.get(openingPermitKey)?.active, permit, openingPermit.epoch);
+        if (commitFailure !== undefined) return openRejected(commitFailure);
+        ownerCurrent = nextOwnerRoot;
+        return entry.result;
+      }
 
-      // All routes, the receipt and the first event become visible at this assignment.
-      if (registryRoot !== base || registrations !== registrationSnapshot) return openRejected('OPEN_CONFLICT');
-      const commitFailure = permitFailure(permits.get(openingPermitKey)?.active, permit, openingPermit.epoch);
-      if (commitFailure !== undefined) return openRejected(commitFailure);
-      registryRoot = prepared.nextRoot;
-      return prepared.entry.result;
+      const fundingCandidate = bridge.prepareOpening({
+        grant, factoryScope, runtime: joint.runtime, permit: openingPermit.permit, executionEpoch: openingPermit.epoch,
+        ownerReceipt: entry.result.facade.receipt, facts,
+        version: fundingVersion(initialOwner), betting: initialOwner.betting,
+      });
+      if (!fundingCandidate) return openRejected('INVALID_OPENING');
+      try {
+        const coordinator = joint.prepare(entry.result.facade, flowSnapshot(initialOwner, false));
+        if (!coordinator) return openRejected('OPEN_CONFLICT');
+        const { cell: coordinatorCell, base: baseCoordinatorRoot, next: nextCoordinatorRoot } = coordinator;
+        const fundingPublication = bridge.validate(fundingCandidate, coordinatorCell);
+        if (!fundingPublication) return openRejected('INVALID_OPENING');
+        if (ownerCurrent !== base || registrations !== registrationSnapshot) return openRejected('OPEN_CONFLICT');
+        const commitFailure = permitFailure(permits.get(openingPermitKey)?.active, permit, openingPermit.epoch);
+        if (commitFailure !== undefined) return openRejected(commitFailure);
+        if (coordinatorCell.current !== baseCoordinatorRoot) return openRejected('OPEN_CONFLICT');
+        const { cell: fundingCell, nextFundingRoot } = fundingPublication;
+
+        fundingCell.current = nextFundingRoot;
+        ownerCurrent = nextOwnerRoot;
+        coordinatorCell.current = nextCoordinatorRoot;
+        return entry.result;
+      } finally {
+        bridge.discard(fundingCandidate);
+      }
     } catch (error) {
       return openRejected(error instanceof OpeningFailure ? error.code : 'INVALID_OPENING');
     } finally {
@@ -1120,13 +1263,13 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
   function revoke(flow: HandFlowAccess): RevokeResult {
     const binding = capabilityBindings.get(flow);
     if (binding?.role !== 'flow') return Object.freeze({ ok: false, code: 'UNAUTHORIZED' });
-    const existing = resolveGroup(registryRoot, binding.openingKey);
+    const existing = resolveGroup(ownerCurrent, binding.openingKey);
     if (existing?.group !== binding.group) return Object.freeze({ ok: false, code: 'UNAUTHORIZED' });
     if (existing.kind === 'revoked') return Object.freeze({ ok: true, revoked: false });
     const revoked: RevokedBindingGroup = Object.freeze({
       kind: 'revoked', openingKey: existing.openingKey, group: existing.group,
     });
-    registryRoot = Object.freeze(registryRoot.map((entry) => entry === existing ? revoked : entry));
+    ownerCurrent = Object.freeze(ownerCurrent.map((entry) => entry === existing ? revoked : entry));
     return Object.freeze({ ok: true, revoked: true });
   }
 

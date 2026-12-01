@@ -32,6 +32,8 @@ const appInjectionTest = 'tests/unit/app-hand-flow-runtime.test.ts';
 const terminalRuntimeTest = 'tests/unit/terminal-settlement-runtime.test.ts';
 const terminalSettlementTest = 'tests/unit/terminal-settlement.test.ts';
 const terminalD01Test = 'tests/contract/terminal-settlement-d01.test.ts';
+const fundingOpenActionTest = 'tests/contract/s2-06d-funding-open-action.test.ts';
+const lifecycleFactoryName = 'createChallengeHandLifecycle';
 const workerBridge = `${handDirectory}handworkerbridge.ts`;
 const handTestDirectory = 'tests/';
 const internalCoreTests = new Set([
@@ -73,7 +75,10 @@ function isImportMeta(node: ESTree.Node): boolean {
 }
 
 type Dependency =
-  | { readonly kind: 'module'; readonly id: string | undefined; readonly typeOnly?: boolean; readonly facadeOnly?: boolean }
+  | {
+      readonly kind: 'module'; readonly id: string | undefined;
+      readonly typeOnly?: boolean; readonly facadeOnly?: boolean; readonly lifecycleFactoryOnly?: boolean;
+    }
   | { readonly kind: 'glob'; readonly patterns: readonly (string | undefined)[]; readonly base: string | undefined };
 
 function dependencies(program: ESTree.Program): Dependency[] {
@@ -87,7 +92,14 @@ function dependencies(program: ESTree.Program): Dependency[] {
       const facadeOnly = typeOnly && node.specifiers.length > 0 && node.specifiers.every(
         (specifier) => specifier.type === 'ImportSpecifier' && name(specifier.imported) === 'ChallengeHandLifecycleFacade',
       );
-      references.push({ kind: 'module', id: staticString(node.source), typeOnly, facadeOnly });
+      const id = staticString(node.source);
+      const [specifier] = node.specifiers;
+      const lifecycleFactoryOnly = id === '../../Src/app/challenge-hand-lifecycle' &&
+        node.importKind === 'value' && node.attributes.length === 0 && node.specifiers.length === 1 &&
+        specifier.type === 'ImportSpecifier' && specifier.importKind === 'value' &&
+        specifier.imported.type === 'Identifier' && specifier.imported.name === lifecycleFactoryName &&
+        specifier.local.name === lifecycleFactoryName;
+      references.push({ kind: 'module', id, typeOnly, facadeOnly, lifecycleFactoryOnly });
     },
     ExportNamedDeclaration: (node) => { if (node.source) add(node.source); },
     ExportAllDeclaration: (node) => add(node.source),
@@ -150,7 +162,9 @@ function checkBarrel(program: ESTree.Program): string[] {
   return violations;
 }
 
-function allowedEdge(from: string, to: string, production: boolean, typeOnly: boolean, facadeOnly: boolean): boolean {
+function allowedEdge(
+  from: string, to: string, production: boolean, typeOnly: boolean, facadeOnly: boolean, lifecycleFactoryOnly: boolean,
+): boolean {
   if (production && to.startsWith(handTestDirectory)) return false;
   if (to === handTypes) return [publicBarrel, handState, handSession, handCoordinator, workerBridge,
     'tests/unit/hand-worker-bridge.test.ts'].includes(from) || (typeOnly && [
@@ -166,7 +180,8 @@ function allowedEdge(from: string, to: string, production: boolean, typeOnly: bo
   }
   if (to === challengeLifecycle) {
     return from === appEntry || (facadeOnly && [appComponent, appHandRuntime].includes(from)) ||
-      (!production && [appInjectionTest, terminalRuntimeTest].includes(from));
+      (!production && ([appInjectionTest, terminalRuntimeTest].includes(from) ||
+        (from === fundingOpenActionTest && lifecycleFactoryOnly)));
   }
   if (to === approvedRuleProfile) {
     return from === challengeLifecycle || (!production && [appInjectionTest, terminalRuntimeTest].includes(from));
@@ -277,9 +292,9 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
     if (from === publicBarrel && program) violations.push(...checkBarrel(program));
     const references = program ? dependencies(program) : htmlDependencies(file, source);
 
-    const visitEdge = (resolvedFile: string, typeOnly = false, facadeOnly = false) => {
+    const visitEdge = (resolvedFile: string, typeOnly = false, facadeOnly = false, lifecycleFactoryOnly = false) => {
       const to = key(resolvedFile);
-      if (!allowedEdge(from, to, production, typeOnly, facadeOnly)) violations.push(`${from} -> ${to}`);
+      if (!allowedEdge(from, to, production, typeOnly, facadeOnly, lifecycleFactoryOnly)) violations.push(`${from} -> ${to}`);
       else if (to.startsWith('../')) violations.push(`${from} -> external file ${resolvedFile}`);
       else if (!to.startsWith('node_modules/') && isSource(resolvedFile)) queue.push(resolvedFile);
     };
@@ -299,7 +314,7 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
       const id = barePath(reference.id).replaceAll('\\', '/');
       const fixture = id.startsWith('/') ? resolve(root, `.${id}`) : resolve(dirname(file), id);
       if (fixtures.has(key(fixture))) {
-        visitEdge(fixture, reference.typeOnly, reference.facadeOnly);
+        visitEdge(fixture, reference.typeOnly, reference.facadeOnly, reference.lifecycleFactoryOnly);
         continue;
       }
       const result = await resolver.resolveId(id, normalizePath(file));
@@ -308,7 +323,7 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
         violations.push(`${from}: unresolved module ${reference.id}`);
         continue;
       }
-      visitEdge(realpathSync(barePath(result.id)), reference.typeOnly, reference.facadeOnly);
+      visitEdge(realpathSync(barePath(result.id)), reference.typeOnly, reference.facadeOnly, reference.lifecycleFactoryOnly);
     }
   }
   return violations;
@@ -458,6 +473,36 @@ describe('A06 hand architecture import and export boundaries', () => {
       `${appHandRuntime} -> ${handCoordinator}`,
       `${appComponent} -> ${challengeLifecycle}`,
     ]);
+  });
+
+  it('allows the exact lifecycle factory import only in the D2 funding contract test', async () => {
+    const source = "import { createChallengeHandLifecycle } from '../../Src/app/challenge-hand-lifecycle';";
+    const fixtures = new Map([[fundingOpenActionTest, source], [challengeLifecycle, '']]);
+    expect(await auditGraph(vite, false, [fundingOpenActionTest], fixtures)).toEqual([]);
+    const otherTest = 'tests/contract/funding-probe.test.ts';
+    fixtures.set(otherTest, source);
+    expect(await auditGraph(vite, false, [otherTest], fixtures)).toEqual([`${otherTest} -> ${challengeLifecycle}`]);
+  });
+
+  it.each([
+    "import { createChallengeHandLifecycle as createLifecycle } from '../../Src/app/challenge-hand-lifecycle';",
+    "import { createChallengeHandLifecycle, type HandIdentity } from '../../Src/app/challenge-hand-lifecycle';",
+    "import { type createChallengeHandLifecycle } from '../../Src/app/challenge-hand-lifecycle';",
+    "import type { createChallengeHandLifecycle } from '../../Src/app/challenge-hand-lifecycle';",
+    "import { HandIdentity } from '../../Src/app/challenge-hand-lifecycle';",
+    "import * as C from '../../Src/app/challenge-hand-lifecycle';",
+    "import C from '../../Src/app/challenge-hand-lifecycle';",
+    "import '../../Src/app/challenge-hand-lifecycle';",
+    "import('../../Src/app/challenge-hand-lifecycle');",
+    "require('../../Src/app/challenge-hand-lifecycle');",
+    "export { createChallengeHandLifecycle } from '../../Src/app/challenge-hand-lifecycle';",
+    "export * from '../../Src/app/challenge-hand-lifecycle';",
+    "import { createChallengeHandLifecycle } from '../../Src/app/challenge-hand-lifecycle?raw';",
+    "import.meta.glob('../../Src/app/challenge-hand-lifecycle.ts');",
+  ])('rejects a non-approved D2 lifecycle dependency %s', async (source) => {
+    const fixtures = new Map([[fundingOpenActionTest, source], [challengeLifecycle, '']]);
+    expect(await auditGraph(vite, false, [fundingOpenActionTest], fixtures))
+      .toEqual([`${fundingOpenActionTest} -> ${challengeLifecycle}`]);
   });
 
   it.each(['src/presentation/table.ts', 'src/ai/decision.ts', 'src/workers/ai.ts'])(
