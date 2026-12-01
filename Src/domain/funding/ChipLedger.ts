@@ -21,16 +21,45 @@ interface PreparedMovement {
   readonly zeroAmountRecord?: ZeroAmountRecord;
 }
 
-interface PublishedRoot {
-  readonly snapshot: LedgerRoot;
-  readonly byKey: ReadonlyMap<string, FundingTransaction>;
+class PublishedRoot {
+  readonly #byKey: ReadonlyMap<string, FundingTransaction>;
+
+  constructor(readonly snapshot: LedgerRoot, byKey: ReadonlyMap<string, FundingTransaction> = new Map()) {
+    this.#byKey = byKey;
+    Object.freeze(this);
+  }
+
+  readTransaction(key: string): FundingTransaction | undefined {
+    return this.#byKey.get(key);
+  }
+
+  withTransaction(snapshot: LedgerRoot, transaction: FundingTransaction): PublishedRoot {
+    const byKey = new Map(this.#byKey);
+    byKey.set(transaction.key, transaction);
+    return new PublishedRoot(snapshot, byKey);
+  }
+}
+
+interface FundingRootCell {
+  current: PublishedRoot;
 }
 
 interface PreparedWrite {
   readonly base: PublishedRoot;
   readonly next: PublishedRoot;
   readonly permit: FundingPermit;
-  readonly success: FundingResult<FundingReceipt>;
+  readonly transactionKey: string;
+  readonly success: { readonly ok: true; readonly value: FundingReceipt };
+}
+
+type JointOpeningIdentity = OpenHandRequest['identity'] & Pick<OpenHandRequest, 'sessionKey'>;
+type JointFundingIdentity = InitializeRequest['identity'] | JointOpeningIdentity | ActionIdentity;
+
+interface JointFundingPublication {
+  readonly cell: FundingRootCell;
+  readonly baseFundingRoot: PublishedRoot;
+  readonly nextFundingRoot: PublishedRoot;
+  readonly receipt: FundingReceipt;
 }
 
 class FundingFailure extends Error {
@@ -401,8 +430,6 @@ function createNext(
     ...(zeroAmountRecord === undefined ? {} : { zeroAmountRecord }),
   };
   const transaction = { transactionId, key, receipt };
-  const byKey = new Map(base.byKey);
-  byKey.set(key, transaction);
   const snapshot: LedgerRoot = freezeOwned({
     ...original, accounts, totalInjected_u, ledgerVersion, rootRevision,
     ...(configuration === undefined ? {} : { configuration }),
@@ -412,7 +439,7 @@ function createNext(
     transactions: [...original.transactions, transaction],
     idempotency: [...original.idempotency, { key, transactionId, identity, normalizedRequest }],
   });
-  return { next: { snapshot, byKey }, receipt };
+  return { next: base.withTransaction(snapshot, transaction), receipt };
 }
 
 function versionFailure(root: LedgerRoot, expectedLedgerVersion: number, expectedRootRevision: number) {
@@ -423,36 +450,69 @@ function versionFailure(root: LedgerRoot, expectedLedgerVersion: number, expecte
 
 // The trusted challenge composition owns this instance. Readers receive the frozen snapshot.
 export class ChipLedger {
-  #current: PublishedRoot;
+  readonly #cell: FundingRootCell;
   readonly #permits = new WeakMap<FundingPermit, { readonly kind: PermitKind; readonly scopeKey: string }>();
   readonly #candidates = new WeakMap<FundingCandidate, PreparedWrite>();
 
   constructor(challengeId: string) {
-    this.#current = {
-      snapshot: freezeOwned({
-        challengeId: id(challengeId), totalInjected_u: 0, ledgerVersion: 0, rootRevision: 0,
-        accounts: [], escrows: [], entries: [], transactions: [], idempotency: [], receipts: [],
-        continuations: [], pendingEvents: [],
-      }),
-      byKey: new Map(),
-    };
+    const snapshot: LedgerRoot = freezeOwned({
+      challengeId: id(challengeId), totalInjected_u: 0, ledgerVersion: 0, rootRevision: 0,
+      accounts: [], escrows: [], entries: [], transactions: [], idempotency: [], receipts: [],
+      continuations: [], pendingEvents: [],
+    });
+    this.#cell = Object.seal({ current: new PublishedRoot(snapshot) });
+  }
+
+  // The trusted composition retains this capability when registering the original adapter with FundingCommitBridge.
+  static createForJointCommit(challengeId: string, originalAdapter: object) {
+    requireValid(typeof originalAdapter === 'object' && originalAdapter !== null, 'UNAUTHORIZED');
+    const ledger = new ChipLedger(challengeId);
+    return Object.freeze({
+      ledger,
+      validateForJointCommit(
+        adapter: object, permit: FundingPermit, candidate: FundingCandidate, expectedIdentity: JointFundingIdentity,
+      ): FundingResult<JointFundingPublication> {
+        if (adapter !== originalAdapter) return reject('UNAUTHORIZED');
+        try {
+          // Read caller input before checking live state. Property reads can reenter the ledger.
+          const scope = readScope(expectedIdentity);
+          const key = transactionKey(scope.type === 'ACTION'
+            ? { ...scope, actionId: id((expectedIdentity as ActionIdentity).actionId) }
+            : scope);
+          const openingSession = scope.type === 'OPEN_HAND' ? id((expectedIdentity as JointOpeningIdentity).sessionKey) : undefined;
+          if (ledger.#permits.get(permit)?.scopeKey !== scopeKey(scope)) return reject('UNAUTHORIZED');
+          const validated = ledger.#validateCandidate(permit, candidate);
+          if (!validated.ok) return validated;
+          const { base, next, success } = validated.value;
+          const receipt = success.value;
+          if (validated.value.transactionKey !== key ||
+              (openingSession !== undefined && receipt.escrow?.sessionKey !== openingSession)) {
+            return reject('TRANSACTION_CONFLICT');
+          }
+          // The trusted caller uses these references immediately, after all reentrant work and before any external call.
+          return { ok: true, value: Object.freeze({ cell: ledger.#cell, baseFundingRoot: base, nextFundingRoot: next, receipt }) };
+        } catch (error) {
+          return fromFailure(error);
+        }
+      },
+    });
   }
 
   snapshot(): LedgerRoot {
-    return this.#current.snapshot;
+    return this.#cell.current.snapshot;
   }
 
   readAccount(playerId: string): PlayerAccount | undefined {
-    return this.#current.snapshot.accounts.find((account) => account.playerId === playerId);
+    return this.#cell.current.snapshot.accounts.find((account) => account.playerId === playerId);
   }
 
   readEntries(): readonly LedgerEntry[] {
-    return this.#current.snapshot.entries;
+    return this.#cell.current.snapshot.entries;
   }
 
   issuePermit(scope: FundingScope, kind: PermitKind): FundingPermit {
     const trusted = readScope(scope);
-    requireValid(trusted.challengeId === this.#current.snapshot.challengeId, 'UNAUTHORIZED');
+    requireValid(trusted.challengeId === this.#cell.current.snapshot.challengeId, 'UNAUTHORIZED');
     requireValid(kind === 'EXECUTE' || kind === 'VERIFY', 'UNAUTHORIZED');
     const permit = Object.freeze({}) as FundingPermit;
     this.#permits.set(permit, { scopeKey: scopeKey(trusted), kind });
@@ -466,7 +526,7 @@ export class ChipLedger {
   prepare(permit: FundingPermit, request: FundingRequest): FundingResult<FundingCandidate> {
     const authorization = this.#permits.get(permit);
     if (authorization?.kind !== 'EXECUTE') return reject('UNAUTHORIZED');
-    const base = this.#current;
+    const base = this.#cell.current;
     try {
       const suppliedIdentity = request.identity;
       const scope = readScope(suppliedIdentity);
@@ -474,14 +534,16 @@ export class ChipLedger {
       const actionId = scope.type === 'ACTION' ? id((suppliedIdentity as ActionIdentity).actionId) : undefined;
       const copy = copyRequest(request, scope, actionId);
       const key = transactionKey(copy.identity);
-      if (base.byKey.has(key)) return reject('TRANSACTION_CONFLICT');
+      if (base.readTransaction(key) !== undefined) return reject('TRANSACTION_CONFLICT');
       const failure = versionFailure(base.snapshot, copy.expectedLedgerVersion, copy.expectedRootRevision);
       if (failure) return reject(failure);
       const { next, receipt } = createNext(base, copy, key, normalize(copy, key));
       if (this.#permits.get(permit) !== authorization) return reject('UNAUTHORIZED');
-      if (this.#current !== base) return reject('STALE_ROOT_REVISION');
+      if (this.#cell.current !== base) return reject('STALE_ROOT_REVISION');
       const candidate = Object.freeze({}) as FundingCandidate;
-      this.#candidates.set(candidate, { base, next, permit, success: Object.freeze({ ok: true, value: receipt }) });
+      this.#candidates.set(candidate, {
+        base, next, permit, transactionKey: key, success: Object.freeze({ ok: true, value: receipt }),
+      });
       return { ok: true, value: candidate };
     } catch (error) {
       return fromFailure(error);
@@ -489,14 +551,21 @@ export class ChipLedger {
   }
 
   commit(permit: FundingPermit, candidate: FundingCandidate): FundingResult<FundingReceipt> {
+    const validated = this.#validateCandidate(permit, candidate);
+    if (!validated.ok) return validated;
+    this.#cell.current = validated.value.next;
+    return validated.value.success;
+  }
+
+  #validateCandidate(permit: FundingPermit, candidate: FundingCandidate): FundingResult<PreparedWrite> {
     const prepared = this.#candidates.get(candidate);
     if (prepared?.permit !== permit || this.#permits.get(permit)?.kind !== 'EXECUTE') return reject('UNAUTHORIZED');
     const { ledgerVersion, rootRevision } = prepared.base.snapshot;
-    const failure = versionFailure(this.#current.snapshot, ledgerVersion, rootRevision);
+    const current = this.#cell.current;
+    const failure = versionFailure(current.snapshot, ledgerVersion, rootRevision);
     if (failure) return reject(failure);
-    if (this.#current !== prepared.base) return reject('STALE_ROOT_REVISION');
-    this.#current = prepared.next;
-    return prepared.success;
+    if (current !== prepared.base) return reject('STALE_ROOT_REVISION');
+    return { ok: true, value: prepared };
   }
 
   replay(permit: FundingPermit, request: FundingRequest): FundingResult<FundingReceipt> {
@@ -511,7 +580,7 @@ export class ChipLedger {
       const key = transactionKey(copy.identity);
       const canonical = normalize(copy, key).canonical;
       if (this.#permits.get(permit) !== authorization) return reject('UNAUTHORIZED');
-      const original = this.#current.byKey.get(key)?.receipt;
+      const original = this.#cell.current.readTransaction(key)?.receipt;
       if (original === undefined) return reject('NOT_FOUND');
       if (original.normalizedRequest.canonical !== canonical ||
           (scope.type === 'OPEN_HAND' && original.escrow?.sessionKey !== (copy as OpenHandRequest).sessionKey)) {
@@ -525,7 +594,7 @@ export class ChipLedger {
 
   verifyReceipt(permit: FundingPermit, receipt: FundingReceipt): boolean {
     const authorization = this.#permits.get(permit);
-    if (authorization?.kind !== 'VERIFY' || !this.#current.snapshot.receipts.includes(receipt)) return false;
+    if (authorization?.kind !== 'VERIFY' || !this.#cell.current.snapshot.receipts.includes(receipt)) return false;
     const identity = receipt.identity;
     return identity.type !== 'SETTLE_HAND' && scopeKey(identity) === authorization.scopeKey;
   }
