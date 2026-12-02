@@ -3,9 +3,12 @@ import { isFundingAmount } from './FundingTypes';
 import type {
   ActionIdentity, ActionRequest, AmountU, ChallengePlayer, FundingCandidate, FundingConfiguration, FundingErrorCode, FundingIdentity,
   FundingPermit, FundingReceipt, FundingRequest, FundingResult, FundingScope, FundingTransaction, FundingVersions,
-  HandEscrow, HandFundingIdentity, InitializeRequest, LedgerEntry, LedgerRoot, NormalizedFundingPayload,
+  HandCommandReceipt, HandFundingIdentity, InitializeRequest, LedgerEntry, LedgerRoot, NormalizedFundingPayload,
   NormalizedFundingRequest, OpenHandRequest, OpeningPlayer, PlayerAccount, PlayerPayment, ZeroAmountRecord,
+  HandEscrow, PreparedSettlement, SettlementBinding, SettlementPlanReadPort, SettlementFundingReceipt,
+  SettleHandIdentity, TerminalFundingEvidence, TerminalFundingPlan,
 } from './FundingTypes';
+import { buildTerminalFundingEvidence, makeHandSettledOutbox, validateSettlementPlan } from './SettlementExecutor';
 
 type PermitKind = 'EXECUTE' | 'VERIFY';
 type EntryDraft = LedgerEntry extends infer Entry
@@ -50,6 +53,28 @@ interface PreparedWrite {
   readonly permit: FundingPermit;
   readonly transactionKey: string;
   readonly success: { readonly ok: true; readonly value: FundingReceipt };
+}
+
+interface SettlementBindingRecord {
+  readonly port: SettlementPlanReadPort;
+  readonly identity: SettleHandIdentity;
+  readonly isCurrent: () => boolean;
+  readonly readOwnerReceipt: (receipt: FundingReceipt) => HandCommandReceipt | undefined;
+  originalPlan?: TerminalFundingPlan;
+}
+
+interface SettlementReservation extends FundingVersions {
+  readonly base: PublishedRoot;
+  readonly binding: SettlementBinding;
+  readonly identity: SettleHandIdentity;
+  readonly transactionId: string;
+}
+
+interface PreparedSettlementWrite {
+  readonly reservation: SettlementReservation;
+  readonly next: PublishedRoot;
+  readonly originalPlan: TerminalFundingPlan;
+  readonly success: FundingResult<{ readonly receipt: SettlementFundingReceipt; readonly evidence: TerminalFundingEvidence }>;
 }
 
 type JointOpeningIdentity = OpenHandRequest['identity'] & Pick<OpenHandRequest, 'sessionKey'>;
@@ -453,6 +478,10 @@ export class ChipLedger {
   readonly #cell: FundingRootCell;
   readonly #permits = new WeakMap<FundingPermit, { readonly kind: PermitKind; readonly scopeKey: string }>();
   readonly #candidates = new WeakMap<FundingCandidate, PreparedWrite>();
+  readonly #settlementBindings = new WeakMap<SettlementBinding, SettlementBindingRecord>();
+  readonly #settlementCandidates = new WeakMap<FundingCandidate, PreparedSettlementWrite>();
+  #settlementBinding: SettlementBinding | undefined;
+  #settlementReservation: SettlementReservation | undefined;
 
   constructor(challengeId: string) {
     const snapshot: LedgerRoot = freezeOwned({
@@ -495,6 +524,22 @@ export class ChipLedger {
           return fromFailure(error);
         }
       },
+      bindSettlement(
+        adapter: object, port: SettlementPlanReadPort, identity: SettleHandIdentity, isCurrent: () => boolean,
+        readOwnerReceipt: (receipt: FundingReceipt) => HandCommandReceipt | undefined,
+      ): SettlementBinding | undefined {
+        const escrow = ledger.#cell.current.snapshot.escrows[0];
+        if (adapter !== originalAdapter || typeof isCurrent !== 'function' || typeof readOwnerReceipt !== 'function' ||
+            ledger.#settlementBinding || !Object.isFrozen(port) || typeof port?.read !== 'function' ||
+            identity.type !== 'SETTLE_HAND' || identity.challengeId !== challengeId ||
+            escrow?.status !== 'OPEN' || !sameHand(escrow, identity)) return;
+        const capability = Object.freeze({}) as SettlementBinding;
+        const { sessionKey, handId } = identity;
+        ledger.#settlementBindings.set(capability, { port, isCurrent, readOwnerReceipt,
+          identity: Object.freeze({ type: 'SETTLE_HAND', challengeId, sessionKey, handId }) });
+        ledger.#settlementBinding = capability;
+        return capability;
+      },
     });
   }
 
@@ -524,6 +569,7 @@ export class ChipLedger {
   }
 
   prepare(permit: FundingPermit, request: FundingRequest): FundingResult<FundingCandidate> {
+    if (this.#settlementReservation) return reject('TRANSACTION_CONFLICT');
     const authorization = this.#permits.get(permit);
     if (authorization?.kind !== 'EXECUTE') return reject('UNAUTHORIZED');
     const base = this.#cell.current;
@@ -539,6 +585,7 @@ export class ChipLedger {
       if (failure) return reject(failure);
       const { next, receipt } = createNext(base, copy, key, normalize(copy, key));
       if (this.#permits.get(permit) !== authorization) return reject('UNAUTHORIZED');
+      if (this.#settlementReservation) return reject('TRANSACTION_CONFLICT');
       if (this.#cell.current !== base) return reject('STALE_ROOT_REVISION');
       const candidate = Object.freeze({}) as FundingCandidate;
       this.#candidates.set(candidate, {
@@ -551,13 +598,162 @@ export class ChipLedger {
   }
 
   commit(permit: FundingPermit, candidate: FundingCandidate): FundingResult<FundingReceipt> {
+    if (this.#settlementReservation) return reject('TRANSACTION_CONFLICT');
     const validated = this.#validateCandidate(permit, candidate);
     if (!validated.ok) return validated;
     this.#cell.current = validated.value.next;
     return validated.value.success;
   }
 
+  prepareSettlement(binding: SettlementBinding): FundingResult<PreparedSettlement> {
+    if (this.#settlementReservation) return reject('TRANSACTION_CONFLICT');
+    const authority = this.#settlementBindings.get(binding);
+    if (!authority || this.#settlementBinding !== binding) return reject('UNAUTHORIZED');
+    const base = this.#cell.current;
+    const key = transactionKey(authority.identity);
+    if (base.readTransaction(key)) return reject('TRANSACTION_CONFLICT');
+    const reservation: SettlementReservation = Object.freeze({
+      base, binding, identity: authority.identity, ledgerVersion: base.snapshot.ledgerVersion,
+      rootRevision: base.snapshot.rootRevision, transactionId: JSON.stringify(['s2-06d-transaction-v1', key]),
+    });
+    this.#settlementReservation = reservation;
+    let prepared = false;
+    try {
+      if (!authority.isCurrent()) return reject('UNAUTHORIZED');
+      const state = authority.port.read();
+      if (state.status === 'WAITING') return reject('NOT_FOUND');
+      if (state.status === 'UNAUTHORIZED') return reject('UNAUTHORIZED');
+      if (state.status !== 'READY') return reject('STALE_SOURCE');
+      const originalPlan = state.plan;
+      if (authority.originalPlan && authority.originalPlan !== originalPlan) return reject('TRANSACTION_CONFLICT');
+      authority.originalPlan = originalPlan;
+      const validated = validateSettlementPlan(base.snapshot, originalPlan, authority.identity, key, authority.readOwnerReceipt);
+      if (!validated.ok) return validated;
+      const { plan, identity, normalizedRequest, openingReceipt, actionReceipts, entriesBefore,
+        transactionsBefore, idempotencyBefore, accountsBefore, escrowBefore } = validated.value;
+      const { transactionId } = reservation;
+      const ledgerVersion = add(reservation.ledgerVersion, 1);
+      const rootRevision = add(reservation.rootRevision, 1);
+      const movementByPlayer = new Map<string, number>();
+      for (const refund of plan.refunds) {
+        movementByPlayer.set(refund.playerId, add(movementByPlayer.get(refund.playerId) ?? 0, refund.amount_u));
+      }
+      for (const pot of plan.pots) {
+        for (const payout of pot.payouts) movementByPlayer.set(payout.playerId,
+          add(movementByPlayer.get(payout.playerId) ?? 0, payout.amount_u));
+      }
+      const accounts = Object.freeze(accountsBefore.map((account) => {
+        const credit = movementByPlayer.get(account.playerId) ?? 0;
+        return Object.freeze({ ...account, available_u: add(account.available_u, credit) });
+      }));
+      const escrow: HandEscrow & { readonly status: 'SETTLED' } = Object.freeze({ ...escrowBefore, status: 'SETTLED', held_u: 0 });
+      requireValid(accounts.reduce((total, account) => add(total, account.available_u), 0) === base.snapshot.totalInjected_u,
+        'FUNDING_INVARIANT');
+      const source = plan.source;
+      const entries: LedgerEntry[] = [];
+      const escrowEndpoint = Object.freeze({ kind: 'ESCROW' as const, sessionKey: identity.sessionKey, handId: identity.handId });
+      for (const refund of plan.refunds) {
+        const account = accountsBefore.find(({ playerId }) => playerId === refund.playerId);
+        if (!account || refund.amount_u === 0) return reject('FUNDING_INVARIANT');
+        const sequence = entries.length;
+        entries.push(Object.freeze({ type: 'REFUND', challengeId: identity.challengeId, sessionKey: identity.sessionKey,
+          handId: identity.handId, openingKey: escrowBefore.openingKey, playerId: refund.playerId,
+          physicalSeatId: account.physicalSeatId, amount_u: refund.amount_u, from: escrowEndpoint,
+          to: Object.freeze({ kind: 'PLAYER' as const, playerId: refund.playerId }), planId: plan.planId,
+          fromThreshold_u: refund.fromThreshold_u, throughThreshold_u: refund.throughThreshold_u,
+          transactionId, sequence, ledgerVersion, rootRevision,
+          entryId: JSON.stringify(['s2-06d-entry-v1', transactionId, sequence]) }));
+      }
+      for (const pot of plan.pots) {
+        for (const payout of pot.payouts) {
+          const account = accountsBefore.find(({ playerId }) => playerId === payout.playerId);
+          if (!account || payout.amount_u === 0) return reject('FUNDING_INVARIANT');
+          const sequence = entries.length;
+          entries.push(Object.freeze({ type: 'PAYOUT', challengeId: identity.challengeId, sessionKey: identity.sessionKey,
+            handId: identity.handId, openingKey: escrowBefore.openingKey, playerId: payout.playerId,
+            physicalSeatId: account.physicalSeatId, amount_u: payout.amount_u, from: escrowEndpoint,
+            to: Object.freeze({ kind: 'PLAYER' as const, playerId: payout.playerId }), planId: plan.planId,
+            potIndex: pot.potIndex, transactionId, sequence, ledgerVersion, rootRevision,
+            entryId: JSON.stringify(['s2-06d-entry-v1', transactionId, sequence]) }));
+        }
+      }
+      if (entries.length === 0) return reject('FUNDING_INVARIANT');
+      const outboxItem = makeHandSettledOutbox({ identity, plan, transactionId,
+        committedLedgerVersion: ledgerVersion, committedRootRevision: rootRevision, finalAccounts: accounts });
+      const receipt: SettlementFundingReceipt = Object.freeze({ identity, normalizedRequest,
+        expectedLedgerVersion: reservation.ledgerVersion, expectedRootRevision: reservation.rootRevision,
+        committedLedgerVersion: ledgerVersion, committedRootRevision: rootRevision, transactionId,
+        entryIds: Object.freeze(entries.map(({ entryId }) => entryId)), accounts, escrow, planId: plan.planId,
+        source, handSettledEventId: outboxItem.eventId });
+      const transaction: FundingTransaction = Object.freeze({ transactionId, key, receipt });
+      const evidence = buildTerminalFundingEvidence({ identity, plan, normalizedRequest, transaction, receipt,
+        accountsBefore, escrowBefore, entriesBefore, transactionsBefore, idempotencyBefore, actionReceipts,
+        openingReceipt, settlementEntries: entries, outboxItem });
+      const nextSnapshot: LedgerRoot = freezeOwned({ ...base.snapshot, accounts, ledgerVersion, rootRevision,
+        escrows: Object.freeze([escrow]), entries: Object.freeze([...base.snapshot.entries, ...entries]),
+        receipts: Object.freeze([...base.snapshot.receipts, receipt]),
+        transactions: Object.freeze([...base.snapshot.transactions, transaction]),
+        idempotency: Object.freeze([...base.snapshot.idempotency, Object.freeze({ key, transactionId, identity, normalizedRequest })]),
+        pendingEvents: Object.freeze([...base.snapshot.pendingEvents, outboxItem]) });
+      const candidate = Object.freeze({}) as FundingCandidate;
+      const success = Object.freeze({ ok: true as const, value: Object.freeze({ receipt, evidence }) });
+      const write = Object.freeze({ reservation, originalPlan, success, next: base.withTransaction(nextSnapshot, transaction) });
+      const preparedResult = Object.freeze({ candidate, originalPlan, transaction, receipt, evidence });
+      const finalState = authority.isCurrent() && authority.port.read();
+      if (!finalState || finalState.status !== 'READY' || finalState.plan !== originalPlan) return reject('STALE_SOURCE');
+      if (!this.#hasSettlementReservation(binding, reservation)) return reject('STALE_ROOT_REVISION');
+      this.#settlementCandidates.set(candidate, write);
+      prepared = true;
+      return { ok: true, value: preparedResult };
+    } catch (error) {
+      return error instanceof FundingFailure ? reject(error.code) : reject('FUNDING_INVARIANT');
+    } finally {
+      if (!prepared) this.#settlementReservation = undefined;
+    }
+  }
+
+  validateSettlement(binding: SettlementBinding, candidate: FundingCandidate): boolean {
+    const prepared = this.#settlementCandidates.get(candidate);
+    const authority = this.#settlementBindings.get(binding);
+    if (!prepared || !authority || !this.#hasSettlementReservation(binding, prepared.reservation)) return false;
+    try {
+      const state = authority.isCurrent() && authority.port.read();
+      return !!state && state.status === 'READY' && state.plan === prepared.originalPlan &&
+        this.#hasSettlementReservation(binding, prepared.reservation);
+    } catch {
+      return false;
+    }
+  }
+
+  publishSettlement(binding: SettlementBinding, candidate: FundingCandidate):
+    FundingResult<{ readonly receipt: SettlementFundingReceipt; readonly evidence: TerminalFundingEvidence }> {
+    const prepared = this.#settlementCandidates.get(candidate);
+    if (!prepared || !this.#hasSettlementReservation(binding, prepared.reservation)) {
+      return reject('STALE_ROOT_REVISION');
+    }
+    this.#cell.current = prepared.next;
+    this.#settlementReservation = undefined;
+    this.#settlementCandidates.delete(candidate);
+    return prepared.success;
+  }
+
+  discardSettlement(binding: SettlementBinding, candidate: FundingCandidate): boolean {
+    const prepared = this.#settlementCandidates.get(candidate);
+    if (!prepared || !this.#hasSettlementReservation(binding, prepared.reservation)) return false;
+    this.#settlementReservation = undefined;
+    this.#settlementCandidates.delete(candidate);
+    return true;
+  }
+
+  #hasSettlementReservation(binding: SettlementBinding, reservation: SettlementReservation): boolean {
+    const root = this.#cell.current;
+    return this.#settlementReservation === reservation && reservation.binding === binding && root === reservation.base &&
+      reservation.identity === this.#settlementBindings.get(binding)?.identity &&
+      root.snapshot.ledgerVersion === reservation.ledgerVersion && root.snapshot.rootRevision === reservation.rootRevision;
+  }
+
   #validateCandidate(permit: FundingPermit, candidate: FundingCandidate): FundingResult<PreparedWrite> {
+    if (this.#settlementReservation) return reject('TRANSACTION_CONFLICT');
     const prepared = this.#candidates.get(candidate);
     if (prepared?.permit !== permit || this.#permits.get(permit)?.kind !== 'EXECUTE') return reject('UNAUTHORIZED');
     const { ledgerVersion, rootRevision } = prepared.base.snapshot;

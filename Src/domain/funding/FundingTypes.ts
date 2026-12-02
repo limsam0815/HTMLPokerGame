@@ -58,7 +58,7 @@ interface HandVersion {
   readonly ruleRevision: string;
 }
 
-interface HandCommandReceipt {
+export interface HandCommandReceipt {
   readonly commandId: string;
   readonly version: HandVersion;
   readonly batchId: string;
@@ -89,6 +89,22 @@ export interface TerminalFundingPlan {
   readonly totals: Readonly<Pick<SettlementResult,
     'totalContributions_u' | 'totalRefunds_u' | 'totalPots_u' | 'totalPayouts_u'>>;
   readonly audit: SettlementAudit;
+}
+
+export interface SettlementPlanReadPort {
+  read(): { readonly status: 'WAITING' } | { readonly status: 'READY'; readonly plan: TerminalFundingPlan } |
+    { readonly status: 'REJECTED' | 'UNAUTHORIZED' | 'STALE_SOURCE' };
+}
+
+declare const settlementBindingBrand: unique symbol;
+export type SettlementBinding = { readonly [settlementBindingBrand]: true };
+
+export interface PreparedSettlement {
+  readonly candidate: FundingCandidate;
+  readonly originalPlan: TerminalFundingPlan;
+  readonly transaction: FundingTransaction;
+  readonly receipt: SettlementFundingReceipt;
+  readonly evidence: TerminalFundingEvidence;
 }
 
 export interface OpeningPlayer extends FundingSeat {

@@ -1,9 +1,12 @@
 import type { RandomSource } from '../domain/cards';
-import { createFundingCommitBridge } from '../domain/funding/FundingCommitBridge';
-import type { HandFundingIdentity } from '../domain/funding/FundingTypes';
+import {
+  createFundingCommitBridge, type BoundTerminalFunding, type CurrentFundingTerminal, type TerminalFundingPersistence,
+} from '../domain/funding/FundingCommitBridge';
+import type { HandFundingIdentity, SettlementPlanReadPort, TerminalFundingEvidence } from '../domain/funding/FundingTypes';
 import type { EventCursor } from '../domain/hand';
 import { createPositionSnapshot, type PositionSnapshot } from '../domain/positions';
 import { isPhysicalSeatId, type PhysicalSeatId, type SeatMap } from '../domain/seat-map';
+import { createFundingSettlementProbe, openFundingDatabase } from './funding-indexeddb';
 
 type Refusal = { readonly ok: false; readonly code: string };
 type OpenResult = Refusal | { readonly ok: true; readonly identity: HandFundingIdentity };
@@ -18,6 +21,7 @@ interface OpeningProfile {
 interface Coordinator {
   readonly lifecycle: { requestHandPermit(): number | undefined; revokeHand(): void };
   getStatus(): { readonly cursor: EventCursor; readonly version: Pick<HandFundingIdentity, 'sessionKey' | 'handId'> };
+  getTerminalHandoff?(): CurrentFundingTerminal['handoff'] | undefined;
   requestDecision(playerId: string): void;
   advance(after?: EventCursor): unknown;
 }
@@ -54,9 +58,13 @@ function sameHand(left: HandFundingIdentity | undefined, right: HandFundingIdent
     left.handId === right.handId;
 }
 
-// The trusted entry supplies the real host and C factory. Only the facade is passed to the application.
-export function createChallengeFunding<Input extends CoordinatorInput, Runtime extends Coordinator, Public extends Facade>(
-  options: {
+type SettlementStatus = ReturnType<BoundTerminalFunding['read']>['status'];
+type FundingConfirmation = Parameters<BoundTerminalFunding['verifyFunding']>[0];
+const pending = Object.freeze({ status: 'PENDING' as const });
+const unavailable = Object.freeze({ status: 'UNAVAILABLE' as const });
+const unauthorized = Object.freeze({ status: 'UNAUTHORIZED' as const });
+
+interface ChallengeFundingOptions<Input extends CoordinatorInput, Runtime extends Coordinator, Public extends Facade> {
     readonly host: Host<Input, Runtime>;
     readonly createLifecycle: (host: Host<Input, Runtime>) => {
       registerChallenge(config: {
@@ -72,8 +80,10 @@ export function createChallengeFunding<Input extends CoordinatorInput, Runtime e
         };
         canContinue(): false;
         readonly settlement: {
-          bind(identity: HandFundingIdentity, planPort: object, notify: () => void): { read(): { readonly status: 'PENDING' } };
-          verifyFunding(): false;
+          bind(identity: HandFundingIdentity, planPort: SettlementPlanReadPort, notify: () => void):
+            { read(): { readonly status: SettlementStatus } };
+          onPlanReady?(identity: HandFundingIdentity): void;
+          verifyFunding(receipt: FundingConfirmation): boolean;
           verifyPublication(): false;
         };
       }): Refusal | { readonly ok: true; readonly facade: Public };
@@ -90,7 +100,19 @@ export function createChallengeFunding<Input extends CoordinatorInput, Runtime e
     readonly openingKey: string;
     readonly handId: string;
     readonly onBind?: (identity: HandFundingIdentity) => void;
-  },
+}
+
+// Synchronous D2 assembly used by existing contract tests.
+export function createChallengeFunding<Input extends CoordinatorInput, Runtime extends Coordinator, Public extends Facade>(
+  options: ChallengeFundingOptions<Input, Runtime, Public>,
+) {
+  const { stop: _stop, reconcileSettlement: _reconcile, ...funding } = assembleChallengeFunding(options);
+  return Object.freeze(funding);
+}
+
+function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extends Coordinator, Public extends Facade>(
+  options: ChallengeFundingOptions<Input, Runtime, Public>,
+  persistence?: TerminalFundingPersistence,
 ) {
   const { host, createLifecycle, challengeId, configurationId, configurationVersion, ruleRevision, randomSource,
     seatMap, endpoints, startingStacks, openingKey, handId, onBind } = options;
@@ -110,16 +132,51 @@ export function createChallengeFunding<Input extends CoordinatorInput, Runtime e
     players: seatMap.assignments.map(({ playerId, physicalSeatId, kind }) => ({
       playerId, physicalSeatId, playerKind: kind, initial_u: startingStacks[playerId],
     })),
-  });
+  }, persistence);
   const seats = seatMap.assignments.map(({ physicalSeatId }) => physicalSeatId);
   const decisions: { readonly playerId: string; readonly cursor: EventCursor }[] = [];
   let runtime: Runtime | undefined;
-  let binding: { readonly identity: HandFundingIdentity; readonly epoch: number } | undefined;
+  let binding: {
+    readonly identity: HandFundingIdentity;
+    readonly epoch: number;
+    readonly terminal?: BoundTerminalFunding;
+    readonly notify: () => void;
+  } | undefined;
   let admitted = false;
   let blocked = false;
   let opening = false;
   let original: OpenResult | undefined;
   let originalIntent: string | undefined;
+  let storageUnavailable = false;
+  let settlementNotified = false;
+
+  function readSettlement() {
+    const result = binding?.terminal?.read();
+    return result?.status === 'COMMITTED_UNPUBLISHED' ? result : storageUnavailable ? unavailable : result ?? pending;
+  }
+
+  function stop(): void {
+    blocked = true;
+    storageUnavailable = true;
+    funding.lock();
+    runtime?.lifecycle.revokeHand();
+    decisions.length = 0;
+  }
+
+  function notifySettlement(current: NonNullable<typeof binding>, status: SettlementStatus): void {
+    if (status !== 'COMMITTED_UNPUBLISHED' || settlementNotified) return;
+    settlementNotified = true;
+    current.notify();
+  }
+
+  async function reconcileSettlement() {
+    const current = binding;
+    if (current?.terminal) {
+      const result = await current.terminal.reconcile();
+      notifySettlement(current, result.status);
+    }
+    return readSettlement();
+  }
 
   const lifecycle = createLifecycle({
     createCoordinator(input) {
@@ -151,7 +208,7 @@ export function createChallengeFunding<Input extends CoordinatorInput, Runtime e
     },
     canContinue: () => false,
     settlement: Object.freeze({
-      bind(identity: HandFundingIdentity) {
+      bind(identity: HandFundingIdentity, planPort: SettlementPlanReadPort, notify: () => void) {
         const evidence = funding.readOpeningEvidence();
         const epoch = runtime?.lifecycle.requestHandPermit();
         if (!opening || blocked || binding || !evidence || !sameHand(evidence.fundingReceipt.escrow, identity) ||
@@ -160,12 +217,38 @@ export function createChallengeFunding<Input extends CoordinatorInput, Runtime e
           throw new Error('Invalid opening receipt binding.');
         }
         onBind?.(identity);
-        const port = Object.freeze({ read: () => Object.freeze({ status: 'PENDING' as const }) });
-        binding = Object.freeze({ identity, epoch });
+        const terminal = persistence && funding.settlement.bindTerminalPlan({
+          identity, planPort,
+          readCurrentTerminal() {
+            const handoff = runtime?.getTerminalHandoff?.();
+            const liveEpoch = runtime?.lifecycle.requestHandPermit();
+            const status = runtime?.getStatus();
+            if (!handoff || liveEpoch !== epoch || status?.version !== handoff.version ||
+                status.cursor.sessionKey !== handoff.cursor.sessionKey || status.cursor.seq !== handoff.cursor.seq) return;
+            return { handoff, epoch };
+          },
+        });
+        if (persistence && !terminal) throw new Error('Invalid terminal funding source binding.');
+        const port = Object.freeze({
+          read(): { readonly status: SettlementStatus } {
+            return this === port ? { status: readSettlement().status } : unauthorized;
+          },
+        });
+        binding = Object.freeze({ identity, epoch, terminal, notify });
         return port;
       },
-      verifyFunding: () => false as const,
-      verifyPublication: () => false as const,
+      onPlanReady(identity: HandFundingIdentity) {
+        const current = binding;
+        if (!current?.terminal || current.identity !== identity) return;
+        // C can reach READY before the synchronous opening/action call returns.
+        void Promise.resolve().then(async () => {
+          if (blocked || !admitted || binding !== current) return;
+          const result = await current.terminal!.settle();
+          notifySettlement(current, result.status);
+        }).catch(() => stop());
+      },
+      verifyFunding: (receipt: FundingConfirmation) => binding?.terminal?.verifyFunding(receipt) ?? false,
+      verifyPublication: () => binding?.terminal?.verifyPublication() ?? false,
     }),
   });
   if (!registration.ok) {
@@ -230,11 +313,74 @@ export function createChallengeFunding<Input extends CoordinatorInput, Runtime e
   // The trusted caller retains read-only audit functions outside the public facade.
   const facade = Object.freeze({
     ...c, requestOpenHand,
-    requestContinue: () => reject(blocked ? 'FUNDING_ADMISSION_FAILED' : 'CONTINUATION_NOT_ALLOWED'),
+    requestContinue: (_identity?: HandFundingIdentity) => reject(blocked ? 'FUNDING_ADMISSION_FAILED' : 'CONTINUATION_NOT_ALLOWED'),
   });
   return Object.freeze({
     facade, readFunding: funding.readFunding, readOpeningReceipt: funding.readOpeningReceipt,
     readOpeningEvidence: funding.readOpeningEvidence, readOwnerRevision: funding.readOwnerRevision,
     readCoordinatorRevision: funding.readCoordinatorRevision,
+    readSettlement, reconcileSettlement, stop,
   });
+}
+
+// The trusted composition owns the database and lock. Only its facade is passed to application consumers.
+export async function createPersistentChallengeFunding<
+  Input extends CoordinatorInput, Runtime extends Coordinator, Public extends Facade,
+>(options: ChallengeFundingOptions<Input, Runtime, Public>) {
+  if (!globalThis.isSecureContext || !globalThis.navigator?.locks || !options.challengeId.trim()) {
+    throw new Error('FUNDING_OWNERSHIP_UNAVAILABLE');
+  }
+  let storageActive = true;
+  let stop: (() => void) | undefined;
+  const database = await openFundingDatabase({ purpose: 'CREATE', onUnavailable() {
+    storageActive = false;
+    stop?.();
+  } });
+  const { databaseInstanceId } = database;
+  const lockName = JSON.stringify(['s2-06d-v1', 'challenge-lock', databaseInstanceId, options.challengeId]);
+  let signalOwnership!: (locked: boolean) => void;
+  const acquired = new Promise<boolean>((resolve) => { signalOwnership = resolve; });
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  let owned = false;
+  try {
+    const lockTask = navigator.locks.request(lockName, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
+      owned = lock?.name === lockName && lock.mode === 'exclusive';
+      signalOwnership(owned);
+      if (owned) await hold;
+      owned = false;
+    }).catch(() => {
+      owned = false;
+      stop?.();
+      signalOwnership(false);
+    });
+    if (!await acquired || !await database.canStartChallenge(options.challengeId) || !storageActive || !owned) {
+      throw new Error('FUNDING_OWNERSHIP_UNAVAILABLE');
+    }
+    const { stop: block, reconcileSettlement, ...funding } = assembleChallengeFunding(options, Object.freeze({
+      databaseInstanceId,
+      hasOwnership: () => owned && storageActive,
+      commit: database.commitSettlement,
+      async verify(evidence: TerminalFundingEvidence) {
+        return database.verifySettlement(createFundingSettlementProbe(databaseInstanceId, evidence));
+      },
+    }));
+    stop = block;
+    let closing: Promise<void> | undefined;
+    return Object.freeze({ ...funding, databaseInstanceId, reconcileSettlement,
+      close() {
+        if (closing) return closing;
+        block();
+        closing = database.drain().then(reconcileSettlement).then(() => undefined).finally(() => {
+          database.close();
+          release();
+        }).then(() => lockTask);
+        return closing;
+      },
+    });
+  } catch (error) {
+    database.close();
+    release();
+    throw error;
+  }
 }

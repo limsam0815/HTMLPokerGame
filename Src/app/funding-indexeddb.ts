@@ -1,0 +1,591 @@
+import { authorizesTerminalFundingWrite } from '../domain/funding/SettlementExecutor';
+import type { TerminalFundingEvidence } from '../domain/funding/FundingTypes';
+
+export const FUNDING_DATABASE_NAME = 'project01-s2-06d-finance';
+export const FUNDING_DATABASE_VERSION = 1;
+
+const STORE_META = 'meta';
+const STORE_TRANSACTIONS = 'fundingTransactions';
+const STORE_EVIDENCE = 'settlementEvidence';
+const STORE_OUTBOX = 'settlementOutbox';
+const STORE_PUBLICATIONS = 'handSettledPublications';
+const META_KEY = 'database';
+const FINANCE_STORES = [STORE_META, STORE_TRANSACTIONS, STORE_EVIDENCE, STORE_OUTBOX];
+
+export interface FundingDatabaseMeta {
+  readonly key: typeof META_KEY;
+  readonly databaseInstanceId: string;
+  readonly schemaVersion: number;
+  readonly nextPublicationOrdinal: number;
+}
+
+export interface FundingTransactionRecord {
+  readonly transactionId: string;
+  readonly idempotencyKey: string;
+  readonly challengeId: string;
+  readonly sessionKey?: string;
+  readonly handId?: string;
+  readonly kind: string;
+  readonly normalizedPayload: unknown;
+  readonly transaction: unknown;
+  readonly entries: readonly unknown[];
+  readonly zeroAmountRecord?: unknown;
+  readonly buyIns?: readonly unknown[];
+}
+
+export interface FundingSettlementProbe {
+  readonly challengeId: string;
+  readonly sessionKey: string;
+  readonly handId: string;
+  readonly planId: string;
+  readonly handKey: string;
+  readonly idempotencyKey: string;
+  readonly eventId: string;
+  readonly databaseInstanceId: string;
+  readonly transactions: readonly FundingTransactionRecord[];
+  readonly settlementTransaction: FundingTransactionRecord;
+  readonly evidence: { readonly fundingTransactionId: string; readonly handKey: string; readonly evidence: unknown };
+  readonly outbox: {
+    readonly eventId: string;
+    readonly fundingTransactionId: string;
+    readonly challengeId: string;
+    readonly sessionKey: string;
+    readonly handId: string;
+    readonly planId: string;
+    readonly normalizedEvent: string;
+    readonly event: unknown;
+  };
+}
+
+export function createFundingSettlementProbe(databaseInstanceId: string, evidence: TerminalFundingEvidence): FundingSettlementProbe {
+  const { identity: { challengeId, sessionKey, handId }, settlementReceipt, outboxItem } = evidence;
+  const { planId, transactionId } = settlementReceipt;
+  const handKey = JSON.stringify([challengeId, sessionKey, handId]);
+  const rows = evidence.transactions.map((transaction): FundingTransactionRecord => {
+    const { receipt } = transaction;
+    return {
+      challengeId, ...('sessionKey' in receipt.identity || receipt.identity.type === 'OPEN_HAND' ? { sessionKey, handId } : {}),
+      transactionId: transaction.transactionId, idempotencyKey: transaction.key, kind: receipt.identity.type,
+      normalizedPayload: receipt.normalizedRequest, transaction,
+      entries: evidence.entries.filter((entry) => entry.transactionId === transaction.transactionId),
+      ...(receipt.zeroAmountRecord && { zeroAmountRecord: receipt.zeroAmountRecord }),
+      ...(receipt.identity.type === 'OPEN_HAND' && { buyIns: evidence.openingReceipt.buyIns }),
+    };
+  });
+  const settlementTransaction = rows.at(-1);
+  if (!settlementTransaction || settlementTransaction.transactionId !== transactionId) {
+    throw new Error('Incomplete settlement transaction.');
+  }
+  return { databaseInstanceId, challengeId, sessionKey, handId, planId, handKey,
+    eventId: outboxItem.eventId, idempotencyKey: settlementTransaction.idempotencyKey,
+    settlementTransaction, transactions: rows.slice(0, -1),
+    evidence: { fundingTransactionId: transactionId, handKey, evidence },
+    outbox: { ...outboxItem, planId },
+  };
+}
+
+export type SettlementVerificationResult =
+  | { readonly status: 'COMMITTED'; readonly databaseInstanceId: string }
+  | { readonly status: 'NOT_COMMITTED' }
+  | { readonly status: 'UNKNOWN' }
+  | { readonly status: 'UNAVAILABLE' };
+
+export type SettlementCommitResult = SettlementVerificationResult;
+
+export class FundingDatabaseError extends Error {
+  constructor(readonly code: 'UNAVAILABLE' | 'BLOCKED' | 'IDENTITY_MISMATCH' | 'CORRUPT' | 'VERSION_MISMATCH') {
+    super(code);
+    this.name = 'FundingDatabaseError';
+  }
+}
+
+export interface FundingDatabaseReader {
+  readonly databaseInstanceId: string;
+  verifyDatabaseIdentity(): Promise<boolean>;
+  verifySettlement(probe: FundingSettlementProbe): Promise<SettlementVerificationResult>;
+  close(): void;
+}
+
+export interface FundingDatabase extends FundingDatabaseReader {
+  canStartChallenge(challengeId: string): Promise<boolean>;
+  commitSettlement(evidence: TerminalFundingEvidence, isCurrent: () => boolean): Promise<SettlementCommitResult>;
+  drain(): Promise<void>;
+}
+
+export interface OpenFundingDatabaseOptions {
+  readonly onUnavailable?: () => void;
+}
+
+type CreateDatabaseOptions = OpenFundingDatabaseOptions & { readonly purpose: 'CREATE' };
+type RecoverDatabaseOptions = OpenFundingDatabaseOptions & {
+  readonly purpose: 'RECOVER'; readonly expectedDatabaseInstanceId: string;
+};
+
+function requireId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function createDatabaseInstanceId(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
+}
+
+function canonical(value: unknown): string {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError('Persisted funding data contains a non-finite number.');
+    return Object.is(value, -0) ? '0' : String(value);
+  }
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (Array.isArray(value)) {
+    const keys = Object.keys(value);
+    if (keys.length !== value.length || keys.some((key, index) => key !== String(index))) {
+      throw new TypeError('Persisted funding data contains an invalid array.');
+    }
+    return `[${value.map(canonical).join(',')}]`;
+  }
+  if (typeof value !== 'object') throw new TypeError('Persisted funding data is not structured-clone JSON data.');
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new TypeError('Persisted funding data contains a non-plain object.');
+  }
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`).join(',')}}`;
+}
+
+function exact(left: unknown, right: unknown): boolean {
+  try {
+    return canonical(left) === canonical(right);
+  } catch {
+    return false;
+  }
+}
+
+function installSchema(db: IDBDatabase, instanceId: string): void {
+  const meta = db.createObjectStore(STORE_META, { keyPath: 'key' });
+  const transactions = db.createObjectStore(STORE_TRANSACTIONS, { keyPath: 'transactionId' });
+  transactions.createIndex('idempotencyKey', 'idempotencyKey', { unique: true });
+  const evidence = db.createObjectStore(STORE_EVIDENCE, { keyPath: 'fundingTransactionId' });
+  evidence.createIndex('handKey', 'handKey', { unique: true });
+  const outbox = db.createObjectStore(STORE_OUTBOX, { keyPath: 'eventId' });
+  outbox.createIndex('fundingTransactionId', 'fundingTransactionId', { unique: true });
+  const publications = db.createObjectStore(STORE_PUBLICATIONS, { keyPath: 'eventId' });
+  publications.createIndex('fundingTransactionId', 'fundingTransactionId', { unique: true });
+  publications.createIndex('authorityReference', 'authorityReference', { unique: true });
+  publications.createIndex('publicationOrdinal', 'publicationOrdinal', { unique: true });
+  meta.add({ key: META_KEY, databaseInstanceId: instanceId, schemaVersion: FUNDING_DATABASE_VERSION,
+    nextPublicationOrdinal: 1 } satisfies FundingDatabaseMeta);
+}
+
+function validSchema(transaction: IDBTransaction): boolean {
+  const schema = [
+    { name: STORE_META, key: 'key', indexes: [] },
+    { name: STORE_TRANSACTIONS, key: 'transactionId', indexes: ['idempotencyKey'] },
+    { name: STORE_EVIDENCE, key: 'fundingTransactionId', indexes: ['handKey'] },
+    { name: STORE_OUTBOX, key: 'eventId', indexes: ['fundingTransactionId'] },
+    { name: STORE_PUBLICATIONS, key: 'eventId', indexes: ['fundingTransactionId', 'authorityReference', 'publicationOrdinal'] },
+  ];
+  return schema.every(({ name, key, indexes }) => {
+    const store = transaction.objectStore(name);
+    return store.keyPath === key && !store.autoIncrement && indexes.every((field) => {
+      if (!store.indexNames.contains(field)) return false;
+      const index = store.index(field);
+      return index.keyPath === field && index.unique && !index.multiEntry;
+    });
+  });
+}
+
+function validMeta(value: FundingDatabaseMeta | undefined): value is FundingDatabaseMeta {
+  return !!value && value.key === META_KEY && value.schemaVersion === FUNDING_DATABASE_VERSION &&
+    requireId(value.databaseInstanceId) && Number.isSafeInteger(value.nextPublicationOrdinal) &&
+    value.nextPublicationOrdinal >= 1;
+}
+
+function exactBatchIdentity(batch: FundingSettlementProbe, databaseInstanceId: string): boolean {
+  const { challengeId, sessionKey, handId, settlementTransaction: settled, evidence, outbox } = batch;
+  if (![challengeId, sessionKey, handId, batch.planId, batch.idempotencyKey, batch.eventId]
+      .every(requireId) || batch.databaseInstanceId !== databaseInstanceId || !requireId(settled.transactionId) ||
+      batch.handKey !== JSON.stringify([challengeId, sessionKey, handId]) ||
+      settled.challengeId !== challengeId || settled.sessionKey !== sessionKey || settled.handId !== handId ||
+      settled.kind !== 'SETTLE_HAND' || settled.idempotencyKey !== batch.idempotencyKey ||
+      evidence.fundingTransactionId !== settled.transactionId || evidence.handKey !== batch.handKey ||
+      outbox.eventId !== batch.eventId || outbox.fundingTransactionId !== settled.transactionId ||
+      outbox.challengeId !== challengeId || outbox.sessionKey !== sessionKey || outbox.handId !== handId ||
+      outbox.planId !== batch.planId) return false;
+  const ids = new Set([settled.transactionId]);
+  const keys = new Set([batch.idempotencyKey]);
+  for (const row of batch.transactions) {
+    if (!requireId(row.transactionId) || !requireId(row.idempotencyKey) || row.challengeId !== challengeId ||
+        (row.sessionKey !== undefined && row.sessionKey !== sessionKey) ||
+        (row.handId !== undefined && row.handId !== handId) || ids.has(row.transactionId) ||
+        keys.has(row.idempotencyKey)) return false;
+    ids.add(row.transactionId);
+    keys.add(row.idempotencyKey);
+  }
+  return true;
+}
+
+function readBatch(transaction: IDBTransaction, batch: FundingSettlementProbe) {
+  const meta = transaction.objectStore(STORE_META).get(META_KEY) as IDBRequest<FundingDatabaseMeta | undefined>;
+  const transactions = transaction.objectStore(STORE_TRANSACTIONS);
+  const byIdempotencyKey = transactions.index('idempotencyKey');
+  const evidence = transaction.objectStore(STORE_EVIDENCE);
+  const outbox = transaction.objectStore(STORE_OUTBOX);
+  const transactionId = batch.settlementTransaction.transactionId;
+  const history = batch.transactions.map((record) => ({
+    record,
+    primary: transactions.get(record.transactionId),
+    indexed: byIdempotencyKey.get(record.idempotencyKey),
+  }));
+  const terminal = [
+    { record: batch.settlementTransaction, primary: transactions.get(transactionId),
+      indexed: byIdempotencyKey.get(batch.idempotencyKey) },
+    { record: batch.evidence, primary: evidence.get(transactionId), indexed: evidence.index('handKey').get(batch.handKey) },
+    { record: batch.outbox, primary: outbox.get(batch.eventId), indexed: outbox.index('fundingTransactionId').get(transactionId) },
+  ];
+  return { meta, history, terminal, last: terminal[terminal.length - 1].indexed };
+}
+
+function rowState({ record, primary, indexed }: { record: unknown; primary: IDBRequest; indexed: IDBRequest }) {
+  if (primary.result === undefined && indexed.result === undefined) return 'ABSENT';
+  return exact(record, primary.result) && exact(record, indexed.result) ? 'EXACT' : 'MISMATCH';
+}
+
+function readSharedInitialization(
+  transaction: IDBTransaction,
+  batch: FundingSettlementProbe,
+  initialization: FundingTransactionRecord,
+  finish: (matches: boolean) => void,
+): void {
+  const prefix = `${JSON.stringify([batch.challengeId]).slice(0, -1)},`;
+  const cursorRequest = transaction.objectStore(STORE_EVIDENCE).index('handKey')
+    .openCursor(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+  cursorRequest.onsuccess = () => {
+    const cursor = cursorRequest.result;
+    if (!cursor) {
+      finish(false);
+      return;
+    }
+    const row = cursor.value as FundingSettlementProbe['evidence'];
+    const original = row.evidence as { readonly transactions?: readonly unknown[]; readonly outboxItem?: unknown } | undefined;
+    if (row.handKey === batch.handKey || !Array.isArray(original?.transactions) ||
+        !original.transactions.some((record) => exact(record, initialization.transaction))) {
+      cursor.continue();
+      return;
+    }
+    const transactionId = row.fundingTransactionId;
+    const settlement = transaction.objectStore(STORE_TRANSACTIONS).get(transactionId);
+    const outbox = transaction.objectStore(STORE_OUTBOX).index('fundingTransactionId').get(transactionId);
+    outbox.onsuccess = () => {
+      const settled = settlement.result as FundingTransactionRecord | undefined;
+      const event = outbox.result as FundingSettlementProbe['outbox'] | undefined;
+      if (settled?.kind === 'SETTLE_HAND' && settled.challengeId === initialization.challengeId &&
+          JSON.stringify([settled.challengeId, settled.sessionKey, settled.handId]) === row.handKey &&
+          event?.fundingTransactionId === transactionId && event.challengeId === settled.challengeId &&
+          event.sessionKey === settled.sessionKey && event.handId === settled.handId &&
+          original.transactions?.some((record) => exact(record, settled.transaction))) {
+        const { planId: _planId, ...outboxItem } = event;
+        if (exact(original.outboxItem, outboxItem)) {
+          finish(true);
+          return;
+        }
+      }
+      cursor.continue();
+    };
+  };
+}
+
+function strictWrite(db: IDBDatabase, stores: string[]): IDBTransaction {
+  try {
+    return db.transaction(stores, 'readwrite', { durability: 'strict' });
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return db.transaction(stores, 'readwrite');
+  }
+}
+
+export function openFundingDatabase(options: CreateDatabaseOptions): Promise<FundingDatabase>;
+export function openFundingDatabase(options: RecoverDatabaseOptions): Promise<FundingDatabaseReader>;
+export async function openFundingDatabase(options: CreateDatabaseOptions | RecoverDatabaseOptions): Promise<FundingDatabaseReader> {
+  if (!globalThis.indexedDB) throw new FundingDatabaseError('UNAVAILABLE');
+  const expectedId = options.purpose === 'RECOVER' ? options.expectedDatabaseInstanceId : undefined;
+  if (options.purpose === 'RECOVER' && !requireId(expectedId)) throw new FundingDatabaseError('IDENTITY_MISMATCH');
+  let createdId: string | undefined;
+  let request: IDBOpenDBRequest;
+  try {
+    request = indexedDB.open(FUNDING_DATABASE_NAME, FUNDING_DATABASE_VERSION);
+  } catch {
+    throw new FundingDatabaseError('UNAVAILABLE');
+  }
+
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    let settled = false;
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    request.onupgradeneeded = (event) => {
+      const transaction = request.transaction;
+      if (!transaction) {
+        fail(new FundingDatabaseError('CORRUPT'));
+        return;
+      }
+      if (settled || options.purpose === 'RECOVER' || event.oldVersion !== 0) {
+        fail(new FundingDatabaseError('UNAVAILABLE'));
+        transaction.abort();
+        return;
+      }
+      try {
+        createdId = createDatabaseInstanceId();
+        installSchema(request.result, createdId);
+      } catch (error) {
+        fail(error);
+        transaction.abort();
+      }
+    };
+    request.onblocked = () => fail(new FundingDatabaseError('BLOCKED'));
+    request.onerror = () => fail(new FundingDatabaseError(request.error?.name === 'VersionError' ? 'VERSION_MISMATCH' : 'UNAVAILABLE'));
+    request.onsuccess = () => {
+      const opened = request.result;
+      if (settled) {
+        opened.close();
+        return;
+      }
+      settled = true;
+      resolve(opened);
+    };
+  }).catch((error: unknown) => {
+    if (error instanceof FundingDatabaseError) throw error;
+    throw new FundingDatabaseError('UNAVAILABLE');
+  });
+
+  const stores = [...FINANCE_STORES, STORE_PUBLICATIONS];
+  if (db.version !== FUNDING_DATABASE_VERSION || !stores.every((name) => db.objectStoreNames.contains(name))) {
+    db.close();
+    throw new FundingDatabaseError('VERSION_MISMATCH');
+  }
+
+  let closed = false;
+  function invalidate(): void {
+    if (closed) return;
+    closed = true;
+    options.onUnavailable?.();
+  }
+  db.onversionchange = () => {
+    db.close();
+    invalidate();
+  };
+  db.onclose = invalidate;
+
+  function readDatabaseMeta(checkSchema = false): Promise<FundingDatabaseMeta | undefined> {
+    if (closed) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      try {
+        const transaction = db.transaction(checkSchema ? stores : STORE_META, 'readonly');
+        transaction.onabort = () => resolve(undefined);
+        const get = transaction.objectStore(STORE_META).get(META_KEY) as IDBRequest<FundingDatabaseMeta | undefined>;
+        transaction.oncomplete = () => resolve(get.result);
+        if (checkSchema && !validSchema(transaction)) {
+          transaction.abort();
+        }
+      } catch {
+        resolve(undefined);
+      }
+    });
+  }
+
+  const meta = await readDatabaseMeta(true);
+  if (closed || !validMeta(meta) || (expectedId ?? createdId ?? meta.databaseInstanceId) !== meta.databaseInstanceId) {
+    db.close();
+    throw new FundingDatabaseError(closed ? 'UNAVAILABLE' : expectedId ? 'IDENTITY_MISMATCH' : 'CORRUPT');
+  }
+  const databaseInstanceId = meta.databaseInstanceId;
+  const activeWrites = new Set<Promise<void>>();
+  const originalAttempts = new Map<string, string>();
+
+  async function verifyDatabaseIdentity(): Promise<boolean> {
+    const current = await readDatabaseMeta();
+    return !closed && validMeta(current) && current.databaseInstanceId === databaseInstanceId;
+  }
+
+  function verifySettlement(probe: FundingSettlementProbe, endedWrite = false): Promise<SettlementVerificationResult> {
+    return new Promise((resolve) => {
+      try {
+        if (closed || !exactBatchIdentity(probe, databaseInstanceId)) {
+          resolve({ status: 'UNAVAILABLE' });
+          return;
+        }
+        const previous = originalAttempts.get(probe.settlementTransaction.transactionId);
+        const canConfirmAbsence = endedWrite || (previous !== undefined && previous === canonical(probe));
+        // The overlapping readonly transaction starts after previously created writes finish.
+        const transaction = db.transaction(FINANCE_STORES, 'readonly');
+        transaction.onabort = () => resolve({ status: 'UNAVAILABLE' });
+        const { meta: request, history, terminal } = readBatch(transaction, probe);
+        transaction.oncomplete = () => {
+          const current = request.result;
+          if (!validMeta(current) || current.databaseInstanceId !== databaseInstanceId) {
+            resolve({ status: 'UNAVAILABLE' });
+            return;
+          }
+          const states = [...history, ...terminal].map(rowState);
+          if (states.every((state) => state === 'EXACT')) {
+            resolve({ status: 'COMMITTED', databaseInstanceId });
+          } else if (canConfirmAbsence && states.every((state) => state === 'ABSENT')) {
+            resolve({ status: 'NOT_COMMITTED' });
+          } else {
+            resolve({ status: 'UNKNOWN' });
+          }
+        };
+      } catch {
+        resolve({ status: 'UNAVAILABLE' });
+      }
+    });
+  }
+
+  function canStartChallenge(challengeId: string): Promise<boolean> {
+    if (closed || !requireId(challengeId)) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      try {
+        const transaction = strictWrite(db, FINANCE_STORES);
+        transaction.onabort = () => resolve(false);
+        const metaRequest = transaction.objectStore(STORE_META).get(META_KEY) as IDBRequest<FundingDatabaseMeta | undefined>;
+        let clear = true;
+        const scan = (store: string, identify: (value: unknown) => unknown) => {
+          const request = transaction.objectStore(store).openCursor();
+          request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor || !clear) return;
+            const storedChallengeId = identify(cursor.value);
+            clear = requireId(storedChallengeId) && storedChallengeId !== challengeId;
+            if (clear) cursor.continue();
+          };
+        };
+        scan(STORE_TRANSACTIONS, (value) => (value as FundingTransactionRecord | null)?.challengeId);
+        scan(STORE_OUTBOX, (value) => (value as FundingSettlementProbe['outbox'] | null)?.challengeId);
+        scan(STORE_EVIDENCE, (value) => {
+          try {
+            const key = (value as FundingSettlementProbe['evidence'] | null)?.handKey;
+            if (typeof key !== 'string') return;
+            const identity: unknown = JSON.parse(key);
+            if (Array.isArray(identity) && identity.length === 3) return identity[0];
+          } catch {
+            return undefined;
+          }
+        });
+        transaction.oncomplete = () => {
+          const current = metaRequest.result;
+          resolve(!closed && clear && validMeta(current) && current.databaseInstanceId === databaseInstanceId);
+        };
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  function commitSettlement(evidence: TerminalFundingEvidence, isCurrent: () => boolean): Promise<SettlementCommitResult> {
+    return new Promise((resolve) => {
+      let probe: FundingSettlementProbe;
+      let transaction: IDBTransaction;
+      try {
+        if (closed || !authorizesTerminalFundingWrite(evidence, databaseInstanceId, isCurrent)) {
+          resolve({ status: 'UNAVAILABLE' });
+          return;
+        }
+        probe = createFundingSettlementProbe(databaseInstanceId, evidence);
+        if (!exactBatchIdentity(probe, databaseInstanceId)) {
+          resolve({ status: 'UNAVAILABLE' });
+          return;
+        }
+        const transactionId = probe.settlementTransaction.transactionId;
+        const payload = canonical(probe);
+        const original = originalAttempts.get(transactionId);
+        if (original !== undefined && original !== payload) {
+          resolve({ status: 'UNKNOWN' });
+          return;
+        }
+        transaction = strictWrite(db, FINANCE_STORES);
+        originalAttempts.set(transactionId, payload);
+      } catch {
+        resolve({ status: 'UNAVAILABLE' });
+        return;
+      }
+
+      let writeQueued = false;
+      const finished = new Promise<void>((finished) => {
+        transaction.addEventListener('complete', () => finished(), { once: true });
+        transaction.addEventListener('abort', () => finished(), { once: true });
+      });
+      activeWrites.add(finished);
+      void finished.then(() => activeWrites.delete(finished));
+      transaction.oncomplete = () => {
+        if (writeQueued) resolve({ status: 'COMMITTED', databaseInstanceId });
+        else void verifySettlement(probe, true).then(resolve);
+      };
+      transaction.onabort = () => { void verifySettlement(probe, true).then(resolve); };
+      try {
+        const { meta: request, history, terminal, last } = readBatch(transaction, probe);
+        last.onsuccess = () => {
+          try {
+            const current = request.result;
+            const histories = history.map(rowState);
+            const end = terminal.map(rowState);
+            if (!validMeta(current) || current.databaseInstanceId !== databaseInstanceId ||
+                histories.includes('MISMATCH') || end.some((state) => state !== 'ABSENT')) {
+              transaction.abort();
+              return;
+            }
+
+            const write = (historyValid: boolean) => {
+              try {
+                if (!historyValid || !isCurrent()) {
+                  transaction.abort();
+                  return;
+                }
+                const transactions = transaction.objectStore(STORE_TRANSACTIONS);
+                for (const [index, row] of history.entries()) {
+                  if (histories[index] === 'ABSENT') transactions.add(row.record);
+                }
+                transactions.add(probe.settlementTransaction);
+                transaction.objectStore(STORE_EVIDENCE).add(probe.evidence);
+                transaction.objectStore(STORE_OUTBOX).add(probe.outbox);
+                writeQueued = true;
+              } catch {
+                transaction.abort();
+              }
+            };
+            const existing = history.filter((_, index) => histories[index] === 'EXACT');
+            if (!existing.length) write(true);
+            else if (existing.length === 1 && existing[0].record.kind === 'INITIALIZE' &&
+                existing[0].record.sessionKey === undefined && existing[0].record.handId === undefined) {
+              readSharedInitialization(transaction, probe, existing[0].record, write);
+            } else write(false);
+          } catch {
+            transaction.abort();
+          }
+        };
+      } catch {
+        transaction.abort();
+      }
+    });
+  }
+
+  const reader: FundingDatabaseReader = {
+    databaseInstanceId,
+    verifyDatabaseIdentity,
+    verifySettlement: (probe) => verifySettlement(probe),
+    close() {
+      closed = true;
+      db.close();
+    },
+  };
+  if (options.purpose === 'RECOVER') return Object.freeze(reader);
+  return Object.freeze({
+    ...reader, canStartChallenge, commitSettlement,
+    async drain() { await Promise.all(activeWrites); },
+  });
+}
