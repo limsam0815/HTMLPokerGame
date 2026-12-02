@@ -1,5 +1,9 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import type { refuseUntrustedEvidence, runScenario, mutateDatabase, readRows, verifyProbe } from './fixtures/s2-06d-funding-browser';
+import type {
+  changeAdmissionArchive, closeAdmissionChallenge, readAdmissionArchive, readAdmissionLocks,
+  settleAdmissionChallenge, startAdmissionChallenge,
+} from './fixtures/s2-06d-funding-browser';
 
 type Scenario = Awaited<ReturnType<typeof runScenario>>;
 type Probe = NonNullable<Scenario['probe']>;
@@ -279,4 +283,250 @@ test('archives separate odd-chip records for tied pots and retains the folded pl
     [amount_u, Object.fromEntries(payouts.map(({ playerId, amount_u }) => [playerId, amount_u]))]))
     .toEqual([[15, { 'ai-2': 3, 'ai-4': 4, human: 4, 'ai-3': 4 }], [9, { 'ai-2': 4, human: 5 }]]);
   expect(evidence.entries.filter(({ type }) => type === 'PAYOUT')).toHaveLength(6);
+});
+
+async function admissionFixture(page: Page) {
+  await openOrigin(page);
+  return page.evaluateHandle(async () => {
+    const fixture: {
+      changeAdmissionArchive: typeof changeAdmissionArchive;
+      closeAdmissionChallenge: typeof closeAdmissionChallenge;
+      readAdmissionArchive: typeof readAdmissionArchive;
+      readAdmissionLocks: typeof readAdmissionLocks;
+      readRows: typeof readRows;
+      settleAdmissionChallenge: typeof settleAdmissionChallenge;
+      startAdmissionChallenge: typeof startAdmissionChallenge;
+    } =
+      // @ts-expect-error TypeScript does not resolve Vite's root-relative module URLs.
+      await import('/tests/e2e/fixtures/s2-06d-funding-browser.ts');
+    return fixture;
+  });
+}
+
+type AdmissionResult = Awaited<ReturnType<typeof startAdmissionChallenge>>;
+type AdmissionArchive = Awaited<ReturnType<typeof readAdmissionArchive>>;
+type AdmissionSettlement = Awaited<ReturnType<typeof settleAdmissionChallenge>>;
+
+function expectAdmitted(result: AdmissionResult) {
+  expect(result).toMatchObject({ ok: true, assembly: [
+    'readStartingStack:human', 'readStartingStack:ai-1', 'readStartingStack:ai-2', 'createLifecycle', 'registerChallenge',
+  ] });
+  if (!result.ok) throw new Error(`Unexpected admission refusal for ${result.challengeId}: ${result.code}`);
+  expect(result.openingReceipt).toBeUndefined();
+  return result;
+}
+
+function expectAdmissionRefused(result: AdmissionResult) {
+  expect(result).toMatchObject({ ok: false, code: 'FUNDING_OWNERSHIP_UNAVAILABLE', assembly: [] });
+}
+
+function expectLocks(locks: Awaited<ReturnType<typeof readAdmissionLocks>>, databaseInstanceId: string, challengeIds: string[]) {
+  const names = challengeIds.map((id) => JSON.stringify(['s2-06d-v1', 'challenge-lock', databaseInstanceId, id]));
+  expect(locks.held.map(({ name }) => name).sort()).toEqual(names.sort());
+  expect(locks.held.every(({ mode }) => mode === 'exclusive')).toBe(true);
+  expect(locks.pending).toEqual([]);
+}
+
+function expectOriginalArchive(settlement: AdmissionSettlement, archive: AdmissionArchive) {
+  const { hand, probe, verification, status } = settlement;
+  expect(status).toBe('COMMITTED_UNPUBLISHED');
+  expect(verification).toEqual({ status: 'COMMITTED', databaseInstanceId: probe.databaseInstanceId });
+  expect(hand).toMatchObject({ challengeId: probe.challengeId, sessionKey: probe.sessionKey, handId: probe.handId });
+  expect(archive.meta).toMatchObject({ databaseInstanceId: probe.databaseInstanceId, nextPublicationOrdinal: 1 });
+  expect(archive.transactions).toEqual([...probe.transactions, probe.settlementTransaction]
+    .map((row) => ({ primary: row, idempotency: row })));
+  expect(archive.evidence).toEqual({ primary: probe.evidence, hand: probe.evidence });
+  expect(archive.outbox).toEqual({ primary: probe.outbox, transaction: probe.outbox });
+}
+
+function readOriginalArchive(browser: Awaited<ReturnType<typeof admissionFixture>>, settlement: AdmissionSettlement) {
+  return browser.evaluate((fixture, rawProbe) => fixture.readAdmissionArchive(JSON.parse(rawProbe)),
+    JSON.stringify(settlement.probe));
+}
+
+function changeOriginalArchive(browser: Awaited<ReturnType<typeof admissionFixture>>, settlement: AdmissionSettlement,
+  change: Parameters<typeof changeAdmissionArchive>[0]) {
+  return browser.evaluate((fixture, { change, rawProbe }) => fixture.changeAdmissionArchive(change, JSON.parse(rawProbe)),
+    { change, rawProbe: JSON.stringify(settlement.probe) });
+}
+
+async function attachAdmission(info: TestInfo, observation: unknown) {
+  await info.attach('native-challenge-admission', { contentType: 'application/json', body: JSON.stringify(observation, null, 2) });
+}
+
+test('admits a distinct challenge after close and preserves both original archives and indexes', async ({ page }, info) => {
+  const browser = await admissionFixture(page);
+  const challengeA = 'd3-admission-sequential-a';
+  const challengeB = 'd3-admission-sequential-b';
+  const startA = expectAdmitted(await browser.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), challengeA));
+  const locksA = await browser.evaluate((fixture) => fixture.readAdmissionLocks());
+  expectLocks(locksA, startA.databaseInstanceId, [challengeA]);
+  const first = await browser.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), challengeA);
+  await browser.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), challengeA);
+  const released = await browser.evaluate((fixture) => fixture.readAdmissionLocks());
+  expectLocks(released, startA.databaseInstanceId, []);
+  const beforeStart = await browser.evaluate((fixture) => fixture.readRows());
+  const originalA = await readOriginalArchive(browser, first);
+  expectOriginalArchive(first, originalA);
+
+  const startB = expectAdmitted(await browser.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), challengeB));
+  expect(startB).toMatchObject({ origin: startA.origin, databaseInstanceId: startA.databaseInstanceId });
+  const locksB = await browser.evaluate((fixture) => fixture.readAdmissionLocks());
+  expectLocks(locksB, startA.databaseInstanceId, [challengeB]);
+  const afterStart = await browser.evaluate((fixture) => fixture.readRows());
+  expect(afterStart).toEqual(beforeStart);
+
+  const second = await browser.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), challengeB);
+  const archiveA = await readOriginalArchive(browser, first);
+  const archiveB = await readOriginalArchive(browser, second);
+  expect(archiveA).toEqual(originalA);
+  expectOriginalArchive(second, archiveB);
+  const finalRows = await browser.evaluate((fixture) => fixture.readRows());
+  expect(finalRows.meta).toEqual(beforeStart.meta);
+  expect(finalRows.fundingTransactions).toHaveLength(12);
+  expect(new Set(finalRows.fundingTransactions.map(({ idempotencyKey }) => idempotencyKey)).size).toBe(12);
+  expect(finalRows.settlementEvidence).toHaveLength(2);
+  expect(finalRows.settlementOutbox).toHaveLength(2);
+  expect(finalRows.handSettledPublications).toEqual([]);
+  await browser.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), challengeB);
+  await attachAdmission(info, { startA, startB, locksA, released, locksB, first, second, beforeStart, afterStart,
+    archiveA, archiveB, finalRows });
+});
+
+test('rejects an archived challenge ID in a fresh tab after its native lock is released', async ({ page, context }, info) => {
+  const challengeId = 'd3-admission-archived';
+  const original = await admissionFixture(page);
+  const started = expectAdmitted(await original.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), challengeId));
+  const settlement = await original.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), challengeId);
+  await original.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), challengeId);
+  const released = await original.evaluate((fixture) => fixture.readAdmissionLocks());
+  expectLocks(released, started.databaseInstanceId, []);
+  const before = await original.evaluate((fixture) => fixture.readRows());
+
+  const fresh = await admissionFixture(await context.newPage());
+  const refused = await fresh.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), challengeId);
+  expectAdmissionRefused(refused);
+  expect(refused.origin).toBe(started.origin);
+  const after = await fresh.evaluate((fixture) => fixture.readRows());
+  const afterLocks = await fresh.evaluate((fixture) => fixture.readAdmissionLocks());
+  expect(after).toEqual(before);
+  expectLocks(afterLocks, started.databaseInstanceId, []);
+  await attachAdmission(info, { started, settlement, refused, released, afterLocks, before, after });
+});
+
+test('holds distinct challenge locks in two tabs and settles isolated histories in the same database', async ({ page, context }, info) => {
+  const challengeA = 'd3-admission-concurrent-a';
+  const challengeB = 'd3-admission-concurrent-b';
+  const [first, second] = await Promise.all([admissionFixture(page), context.newPage().then(admissionFixture)]);
+  const starts = await Promise.all([
+    first.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), challengeA),
+    second.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), challengeB),
+  ]);
+  const [startA, startB] = starts.map(expectAdmitted);
+  expect(startB).toMatchObject({ origin: startA.origin, databaseInstanceId: startA.databaseInstanceId });
+  const held = await first.evaluate((fixture) => fixture.readAdmissionLocks());
+  expectLocks(held, startA.databaseInstanceId, [challengeA, challengeB]);
+  expect(new Set(held.held.map(({ clientId }) => clientId)).size).toBe(2);
+
+  const [settlementA, settlementB] = await Promise.all([
+    first.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), challengeA),
+    second.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), challengeB),
+  ]);
+  const [archiveA, archiveB] = await Promise.all([
+    readOriginalArchive(first, settlementA), readOriginalArchive(second, settlementB),
+  ]);
+  expectOriginalArchive(settlementA, archiveA);
+  expectOriginalArchive(settlementB, archiveB);
+  const rows = await first.evaluate((fixture) => fixture.readRows());
+  for (const id of [challengeA, challengeB]) {
+    expect(rows.fundingTransactions.filter(({ challengeId }) => challengeId === id)).toHaveLength(6);
+    expect(rows.settlementOutbox.filter(({ challengeId }) => challengeId === id)).toHaveLength(1);
+  }
+  expect(rows.settlementEvidence).toHaveLength(2);
+  expect(rows.handSettledPublications).toEqual([]);
+  await Promise.all([
+    first.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), challengeA),
+    second.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), challengeB),
+  ]);
+  await attachAdmission(info, { startA, startB, held, settlementA, settlementB, archiveA, archiveB, rows });
+});
+
+test('admits exactly one tab in a same-ID race and refuses the loser before assembly', async ({ page, context }, info) => {
+  const challengeId = 'd3-admission-race';
+  const tabs = await Promise.all([admissionFixture(page), context.newPage().then(admissionFixture)]);
+  const starts = await Promise.all(tabs.map((tab) =>
+    tab.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), challengeId)));
+  const winners = starts.filter((result) => result.ok);
+  const losers = starts.filter((result) => !result.ok);
+  expect(winners).toHaveLength(1);
+  expect(losers).toHaveLength(1);
+  const admitted = expectAdmitted(winners[0]);
+  expectAdmissionRefused(losers[0]);
+  expect(losers[0].origin).toBe(admitted.origin);
+  const winner = tabs[starts.indexOf(admitted)];
+  const loser = tabs[starts.indexOf(losers[0])];
+  const [winnerLocks, loserLocks, before] = await Promise.all([
+    winner.evaluate((fixture) => fixture.readAdmissionLocks()),
+    loser.evaluate((fixture) => fixture.readAdmissionLocks()),
+    loser.evaluate((fixture) => fixture.readRows()),
+  ]);
+  expectLocks(winnerLocks, admitted.databaseInstanceId, [challengeId]);
+  expect(loserLocks).toEqual(winnerLocks);
+  expect(before).toMatchObject({ fundingTransactions: [], settlementEvidence: [], settlementOutbox: [],
+    handSettledPublications: [] });
+  const settlement = await winner.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), challengeId);
+  const archive = await readOriginalArchive(loser, settlement);
+  expectOriginalArchive(settlement, archive);
+  await winner.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), challengeId);
+  await attachAdmission(info, { admitted, refused: losers[0], winnerLocks, loserLocks, before, settlement, archive });
+});
+
+test('refuses a fresh challenge when original transaction identity is inconsistent', async ({ page }, info) => {
+  const browser = await admissionFixture(page);
+  const originalId = 'd3-admission-damaged-original';
+  const starting = expectAdmitted(await browser.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), originalId));
+  const original = await browser.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), originalId);
+  await browser.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), originalId);
+  await changeOriginalArchive(browser, original, 'transaction-identity');
+  const before = await browser.evaluate((fixture) => fixture.readRows());
+  expect(before.fundingTransactions.find(({ kind }) => kind === 'SETTLE_HAND')?.challengeId).toBe('damaged-challenge');
+
+  const refused = await browser.evaluate((fixture) => fixture.startAdmissionChallenge('d3-admission-fresh-after-damage'));
+  expectAdmissionRefused(refused);
+  const after = await browser.evaluate((fixture) => fixture.readRows());
+  const locks = await browser.evaluate((fixture) => fixture.readAdmissionLocks());
+  expect(after).toEqual(before);
+  expectLocks(locks, starting.databaseInstanceId, []);
+  await attachAdmission(info, { original, refused, locks, before, after });
+});
+
+test('preserves a valid test publication and refuses a fresh challenge after its database identity is damaged', async ({ page }, info) => {
+  const browser = await admissionFixture(page);
+  const originalId = 'd3-admission-published-original';
+  const freshId = 'd3-admission-fresh-with-publication';
+  const starting = expectAdmitted(await browser.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), originalId));
+  const original = await browser.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), originalId);
+  await browser.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), originalId);
+  const originalRows = await browser.evaluate((fixture) => fixture.readRows());
+  expect(originalRows.handSettledPublications).toEqual([]);
+  await changeOriginalArchive(browser, original, 'publish');
+  const published = await browser.evaluate((fixture) => fixture.readRows());
+  expect(published.handSettledPublications).toMatchObject([{ eventId: original.probe.eventId,
+    databaseInstanceId: starting.databaseInstanceId, challengeId: originalId, publicationOrdinal: 1 }]);
+
+  const admitted = expectAdmitted(await browser.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), freshId));
+  expect(admitted.databaseInstanceId).toBe(starting.databaseInstanceId);
+  const afterAccepted = await browser.evaluate((fixture) => fixture.readRows());
+  expect(afterAccepted).toEqual(published);
+  await browser.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), freshId);
+  await changeOriginalArchive(browser, original, 'publication-identity');
+  const damaged = await browser.evaluate((fixture) => fixture.readRows());
+  expect(damaged.handSettledPublications).toMatchObject([{ databaseInstanceId: 'damaged-database' }]);
+  const refused = await browser.evaluate((fixture) => fixture.startAdmissionChallenge('d3-admission-fresh-after-bad-publication'));
+  expectAdmissionRefused(refused);
+  const afterRefused = await browser.evaluate((fixture) => fixture.readRows());
+  const locks = await browser.evaluate((fixture) => fixture.readAdmissionLocks());
+  expect(afterRefused).toEqual(damaged);
+  expectLocks(locks, starting.databaseInstanceId, []);
+  await attachAdmission(info, { originalRows, published, admitted, afterAccepted, damaged, refused, afterRefused, locks });
 });

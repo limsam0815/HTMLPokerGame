@@ -1,5 +1,5 @@
 import { authorizesTerminalFundingWrite } from '../domain/funding/SettlementExecutor';
-import type { TerminalFundingEvidence } from '../domain/funding/FundingTypes';
+import { handSettledEventId, type TerminalFundingEvidence } from '../domain/funding/FundingTypes';
 
 export const FUNDING_DATABASE_NAME = 'project01-s2-06d-finance';
 export const FUNDING_DATABASE_VERSION = 1;
@@ -55,6 +55,25 @@ export interface FundingSettlementProbe {
     readonly normalizedEvent: string;
     readonly event: unknown;
   };
+}
+
+type StoredSettlementEvidence = Omit<FundingSettlementProbe['evidence'], 'evidence'> & {
+  readonly evidence: TerminalFundingEvidence;
+};
+
+interface StoredPublication {
+  readonly eventId: string;
+  readonly fundingTransactionId: string;
+  readonly challengeId: string;
+  readonly sessionKey: string;
+  readonly handId: string;
+  readonly planId: string;
+  readonly event: unknown;
+  readonly committedLedgerVersion: number;
+  readonly committedRootRevision: number;
+  readonly databaseInstanceId: string;
+  readonly authorityReference: string;
+  readonly publicationOrdinal: number;
 }
 
 export function createFundingSettlementProbe(databaseInstanceId: string, evidence: TerminalFundingEvidence): FundingSettlementProbe {
@@ -227,6 +246,115 @@ function exactBatchIdentity(batch: FundingSettlementProbe, databaseInstanceId: s
     keys.add(row.idempotencyKey);
   }
   return true;
+}
+
+function validOriginalTransaction(
+  row: FundingTransactionRecord, evidence: TerminalFundingEvidence, entryIds: readonly string[], index: number,
+): boolean {
+  const { identity, normalizedRequest, transactionId, escrow } = evidence.transactions[index].receipt;
+  const { challengeId, sessionKey, handId } = evidence.identity;
+  const keyParts = [identity.type, challengeId];
+  switch (identity.type) {
+    case 'INITIALIZE':
+      if (index !== 0 || escrow !== undefined) return false;
+      break;
+    case 'OPEN_HAND':
+      if (index !== 1 || !requireId(identity.openingKey) || identity.handId !== handId ||
+          escrow?.challengeId !== challengeId || escrow.sessionKey !== sessionKey || escrow.handId !== handId ||
+          escrow.openingKey !== identity.openingKey || escrow.status !== 'OPEN') return false;
+      keyParts.push(identity.openingKey, handId);
+      break;
+    case 'ACTION':
+      if (identity.sessionKey !== sessionKey || identity.handId !== handId || !requireId(identity.actionId)) return false;
+      keyParts.push(sessionKey, handId, identity.actionId);
+      break;
+    case 'SETTLE_HAND':
+      if (identity.sessionKey !== sessionKey || identity.handId !== handId) return false;
+      keyParts.push(sessionKey, handId);
+      break;
+    default: return false;
+  }
+  const key = JSON.stringify(keyParts);
+  return identity.challengeId === challengeId && transactionId === row.transactionId && row.idempotencyKey === key &&
+    transactionId === JSON.stringify(['s2-06d-transaction-v1', key]) &&
+    normalizedRequest.canonical === JSON.stringify(normalizedRequest.payload) &&
+    normalizedRequest.payload[0] === 's2-06d-funding-v1' && normalizedRequest.payload[1] === identity.type &&
+    normalizedRequest.payload[2] === key && normalizedRequest.payload[3] === challengeId &&
+    exact(entryIds, evidence.transactions[index].receipt.entryIds) &&
+    row.entries.every((entry) => (entry as { challengeId: string }).challengeId === challengeId) &&
+    exact(evidence.idempotency[index], { key, transactionId, identity, normalizedRequest });
+}
+
+function validArchivedHand(evidence: TerminalFundingEvidence): boolean {
+  const { transactions, openingReceipt, actionReceipts, identity, accountsBefore, escrowBefore, plan } = evidence;
+  const { challengeId, sessionKey, handId } = identity;
+  const { openingReceipt: openingOwner, buyIns, ...opening } = openingReceipt;
+  if (transactions[0]?.receipt.identity.type !== 'INITIALIZE' || transactions[1]?.receipt.identity.type !== 'OPEN_HAND' ||
+      transactions.length !== actionReceipts.length + 3 || !exact(opening, transactions[1].receipt) ||
+      !requireId(openingOwner?.commandId) || !Array.isArray(buyIns) || !Array.isArray(accountsBefore) ||
+      escrowBefore.status !== 'OPEN' || escrowBefore.challengeId !== challengeId ||
+      escrowBefore.sessionKey !== sessionKey || escrowBefore.handId !== handId ||
+      plan.schemaVersion !== 1 || plan.source.challengeId !== challengeId ||
+      plan.source.sessionKey !== sessionKey || plan.source.handId !== handId) return false;
+  return actionReceipts.every(({ ownerReceipt, ...action }, index) =>
+    action.identity.type === 'ACTION' && ownerReceipt?.commandId === action.identity.actionId &&
+    ownerReceipt.version.sessionKey === sessionKey && ownerReceipt.version.handId === handId &&
+    exact(action, transactions[index + 2].receipt));
+}
+
+function permitsChallengeStart(
+  challengeId: string,
+  meta: FundingDatabaseMeta,
+  transactions: readonly FundingTransactionRecord[],
+  evidenceRows: readonly StoredSettlementEvidence[],
+  outboxRows: readonly FundingSettlementProbe['outbox'][],
+  publications: readonly StoredPublication[],
+): boolean {
+  const transactionsById = new Map(transactions.map((row) => [row.transactionId, row]));
+  const outboxById = new Map(outboxRows.map((row) => [row.eventId, row]));
+  const verifiedTransactions = new Set<string>();
+  const verifiedEvents = new Map<string, TerminalFundingEvidence['outboxItem']['event']>();
+  for (const stored of evidenceRows) {
+    const { evidence } = stored;
+    if (evidence.schemaVersion !== 1 || evidence.identity.type !== 'SETTLE_HAND' ||
+        evidence.identity.challengeId === challengeId || !validArchivedHand(evidence)) return false;
+    const probe = createFundingSettlementProbe(meta.databaseInstanceId, evidence);
+    const { settlementReceipt: receipt, outboxItem: outbox } = evidence;
+    const event = outbox.event;
+    if (!exactBatchIdentity(probe, meta.databaseInstanceId) || !exact(probe.evidence, stored) ||
+        !exact(probe.outbox, outboxById.get(probe.eventId)) || verifiedEvents.has(probe.eventId) ||
+        !exact(receipt, evidence.transactions.at(-1)?.receipt) || !exact(receipt.identity, evidence.identity) ||
+        !exact(receipt.source, evidence.plan.source) || receipt.planId !== evidence.plan.planId ||
+        receipt.handSettledEventId !== handSettledEventId(evidence.identity) || probe.eventId !== receipt.handSettledEventId ||
+        outbox.normalizedEvent !== JSON.stringify(event) || event.schemaVersion !== 1 || event.type !== 'HandSettled' ||
+        event.eventId !== probe.eventId || event.fundingTransactionId !== receipt.transactionId ||
+        event.challengeId !== probe.challengeId || event.sessionKey !== probe.sessionKey || event.handId !== probe.handId ||
+        event.planId !== receipt.planId || !exact(event.source, receipt.source) || !exact(event.finalAccounts, receipt.accounts) ||
+        receipt.escrow.status !== 'SETTLED' || receipt.escrow.held_u !== 0 ||
+        event.committedLedgerVersion !== receipt.committedLedgerVersion || event.committedRootRevision !== receipt.committedRootRevision ||
+        evidence.transactions.length !== evidence.idempotency.length) return false;
+
+    const originalTransactions = [...probe.transactions, probe.settlementTransaction];
+    const entryIds = originalTransactions.map((row) => row.entries.map((entry) => (entry as { entryId: string }).entryId));
+    if (!exact(entryIds.flat(), evidence.entries.map(({ entryId }) => entryId)) ||
+        !originalTransactions.every((row, index) => validOriginalTransaction(row, evidence, entryIds[index], index) &&
+        exact(row, transactionsById.get(row.transactionId)))) return false;
+    for (const row of originalTransactions) verifiedTransactions.add(row.transactionId);
+    verifiedEvents.set(event.eventId, event);
+  }
+
+  if (verifiedTransactions.size !== transactions.length || verifiedEvents.size !== outboxRows.length) return false;
+  return publications.every((row) => {
+    const event = verifiedEvents.get(row.eventId);
+    return !!event && exact(row.event, event) && row.databaseInstanceId === meta.databaseInstanceId &&
+      row.fundingTransactionId === event.fundingTransactionId && row.challengeId === event.challengeId &&
+      row.sessionKey === event.sessionKey && row.handId === event.handId && row.planId === event.planId &&
+      row.committedLedgerVersion === event.committedLedgerVersion && row.committedRootRevision === event.committedRootRevision &&
+      row.authorityReference === JSON.stringify(['s2-06d-hand-settled-authority-v1',
+        meta.databaseInstanceId, event.fundingTransactionId, event.eventId]) &&
+      Number.isSafeInteger(row.publicationOrdinal) && row.publicationOrdinal >= 1 &&
+      row.publicationOrdinal < meta.nextPublicationOrdinal;
+  });
 }
 
 function readBatch(transaction: IDBTransaction, batch: FundingSettlementProbe) {
@@ -451,35 +579,22 @@ export async function openFundingDatabase(options: CreateDatabaseOptions | Recov
     if (closed || !requireId(challengeId)) return Promise.resolve(false);
     return new Promise((resolve) => {
       try {
-        const transaction = strictWrite(db, FINANCE_STORES);
+        // An overlapping snapshot sees the end of earlier archive and publication writes.
+        const transaction = db.transaction(stores, 'readonly');
         transaction.onabort = () => resolve(false);
         const metaRequest = transaction.objectStore(STORE_META).get(META_KEY) as IDBRequest<FundingDatabaseMeta | undefined>;
-        let clear = true;
-        const scan = (store: string, identify: (value: unknown) => unknown) => {
-          const request = transaction.objectStore(store).openCursor();
-          request.onsuccess = () => {
-            const cursor = request.result;
-            if (!cursor || !clear) return;
-            const storedChallengeId = identify(cursor.value);
-            clear = requireId(storedChallengeId) && storedChallengeId !== challengeId;
-            if (clear) cursor.continue();
-          };
-        };
-        scan(STORE_TRANSACTIONS, (value) => (value as FundingTransactionRecord | null)?.challengeId);
-        scan(STORE_OUTBOX, (value) => (value as FundingSettlementProbe['outbox'] | null)?.challengeId);
-        scan(STORE_EVIDENCE, (value) => {
-          try {
-            const key = (value as FundingSettlementProbe['evidence'] | null)?.handKey;
-            if (typeof key !== 'string') return;
-            const identity: unknown = JSON.parse(key);
-            if (Array.isArray(identity) && identity.length === 3) return identity[0];
-          } catch {
-            return undefined;
-          }
-        });
+        const transactions = transaction.objectStore(STORE_TRANSACTIONS).getAll() as IDBRequest<FundingTransactionRecord[]>;
+        const evidence = transaction.objectStore(STORE_EVIDENCE).getAll() as IDBRequest<StoredSettlementEvidence[]>;
+        const outbox = transaction.objectStore(STORE_OUTBOX).getAll() as IDBRequest<FundingSettlementProbe['outbox'][]>;
+        const publications = transaction.objectStore(STORE_PUBLICATIONS).getAll() as IDBRequest<StoredPublication[]>;
         transaction.oncomplete = () => {
-          const current = metaRequest.result;
-          resolve(!closed && clear && validMeta(current) && current.databaseInstanceId === databaseInstanceId);
+          try {
+            const current = metaRequest.result;
+            resolve(!closed && validMeta(current) && current.databaseInstanceId === databaseInstanceId &&
+              permitsChallengeStart(challengeId, current, transactions.result, evidence.result, outbox.result, publications.result));
+          } catch {
+            resolve(false);
+          }
         };
       } catch {
         resolve(false);

@@ -58,7 +58,7 @@ function randomFor(faces: readonly string[]) {
   };
 }
 
-async function tableFor(vector: Vector) {
+async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, assembly?: string[]) {
   const players = vector === '170' ? 3 : vector === 'four' ? 4 : vector === 'odd' ? 5 : 2;
   const stacks = vector === '170' ? [100, 60, 20] : vector === 'four' ? [800, 80, 200, 500] :
     vector === 'odd' ? [7, 7, 7, 3, 3] : [100, 100];
@@ -75,7 +75,6 @@ async function tableFor(vector: Vector) {
         : vector === 'odd'
           ? ['2d', '3d', '4d', '5d', '6d', '7d', '8d', '9d', 'Td', 'Jd', '2h', 'Tc', 'Jc', 'Qc', '3h', 'Kc', '4h', 'Ac']
           : [];
-  const realHost = createHandFlowRuntimeHost();
   const requests = new Map<string, string>();
   const channels = new Map<string, EventTarget>();
   const failures: unknown[] = [];
@@ -104,19 +103,21 @@ async function tableFor(vector: Vector) {
       removeMessageListener(listener) { channel.removeEventListener('message', listener as EventListener); },
     };
   });
-  const challengeId = `d3-browser-${vector}`;
   const funding = await createPersistentChallengeFunding({
     host: { createCoordinator(options: Parameters<Host['createCoordinator']>[0]) {
+      assembly?.push('createCoordinator');
       adapter = options.funding;
-      coordinator = realHost.createCoordinator({
+      coordinator = createHandFlowRuntimeHost().createCoordinator({
         ...options,
         onFailure(failure) { failures.push(failure); options.onFailure?.(failure); },
       });
       return coordinator;
     } },
     createLifecycle(host: Host) {
+      assembly?.push('createLifecycle');
       const lifecycle = createChallengeHandLifecycle(host);
       return { ...lifecycle, registerChallenge(config) {
+        assembly?.push('registerChallenge');
         settlement = config.settlement;
         if (!settlement) throw new Error('Missing real settlement configuration.');
         return lifecycle.registerChallenge({ ...config, settlement: {
@@ -131,7 +132,11 @@ async function tableFor(vector: Vector) {
       } };
     },
     challengeId, configurationId: 'd3-browser-fixture', configurationVersion: '1', ruleRevision: 'D01-V1.0',
-    randomSource: randomFor(deck), seatMap, position, startingStacks, endpoints,
+    randomSource: randomFor(deck), seatMap, position, endpoints,
+    startingStacks: assembly ? new Proxy(startingStacks, { get(target, key, receiver) {
+      assembly.push(`readStartingStack:${String(key)}`);
+      return Reflect.get(target, key, receiver);
+    } }) : startingStacks,
     openingKey: `${challengeId}:opening`, handId: `${challengeId}:hand`,
   });
   function act(playerId: string, selection: Selection) {
@@ -153,6 +158,7 @@ async function tableFor(vector: Vector) {
   return {
     funding,
     open() {
+      assembly?.push('requestOpenHand');
       const opened = funding.facade.requestOpenHand();
       if (!opened.ok) throw new Error(`Opening rejected: ${opened.code}`);
       return opened.identity;
@@ -349,6 +355,116 @@ export async function readRows() {
       ) as Parameters<typeof resolve>[0] & Record<string, unknown>);
     });
   } finally { db.close(); }
+}
+
+const admittedChallenges = new Map<string, Awaited<ReturnType<typeof tableFor>>>();
+
+export async function startAdmissionChallenge(challengeId: string) {
+  const assembly: string[] = [];
+  try {
+    const table = await tableFor('170', challengeId, assembly);
+    admittedChallenges.set(challengeId, table);
+    return { ok: true, assembly, challengeId, origin: location.origin,
+      databaseInstanceId: table.funding.databaseInstanceId, openingReceipt: table.funding.readOpeningReceipt() } as const;
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return { ok: false, assembly, challengeId, origin: location.origin, code: error.message } as const;
+  }
+}
+
+export async function settleAdmissionChallenge(challengeId: string) {
+  const table = admittedChallenges.get(challengeId);
+  if (!table) throw new Error(`Challenge ${challengeId} was not admitted in this tab.`);
+  const watch = watchWrite('none', table);
+  try {
+    const hand = table.open();
+    table.finish();
+    const end = await watch.done;
+    const probe = watch.readProbe();
+    if (end !== 'complete' || !probe) throw new Error(`Challenge ${challengeId} did not finish its native write.`);
+    const verification = await verifyProbe(probe);
+    return { hand, probe, verification, status: table.funding.readSettlement().status, timeline: watch.timeline };
+  } finally {
+    watch.restore();
+  }
+}
+
+export async function closeAdmissionChallenge(challengeId: string) {
+  const table = admittedChallenges.get(challengeId);
+  if (!table) throw new Error(`Challenge ${challengeId} was not admitted in this tab.`);
+  await table.funding.close();
+  admittedChallenges.delete(challengeId);
+}
+
+export async function readAdmissionLocks() {
+  const { held = [], pending = [] } = await navigator.locks.query();
+  return { held, pending };
+}
+
+export async function readAdmissionArchive(probe: FundingSettlementProbe) {
+  const database = await databaseConnection();
+  try {
+    return await new Promise<{
+      meta: unknown;
+      transactions: { primary: FundingTransactionRecord; idempotency: FundingTransactionRecord }[];
+      evidence: { primary: EvidenceRecord; hand: EvidenceRecord };
+      outbox: { primary: OutboxRecord; transaction: OutboxRecord };
+    }>((resolve, reject) => {
+      const transaction = database.transaction(allStores, 'readonly');
+      const transactions = transaction.objectStore('fundingTransactions');
+      const idempotency = transactions.index('idempotencyKey');
+      const evidence = transaction.objectStore('settlementEvidence');
+      const outbox = transaction.objectStore('settlementOutbox');
+      const requests = [...probe.transactions, probe.settlementTransaction].map((row) => ({
+        primary: transactions.get(row.transactionId), idempotency: idempotency.get(row.idempotencyKey),
+      }));
+      const meta = transaction.objectStore('meta').get('database');
+      const directEvidence = evidence.get(probe.settlementTransaction.transactionId);
+      const handEvidence = evidence.index('handKey').get(probe.handKey);
+      const directOutbox = outbox.get(probe.eventId);
+      const linkedOutbox = outbox.index('fundingTransactionId').get(probe.settlementTransaction.transactionId);
+      transaction.onabort = () => reject(transaction.error);
+      transaction.oncomplete = () => resolve({ meta: meta.result,
+        transactions: requests.map(({ primary, idempotency: indexed }) => ({ primary: primary.result, idempotency: indexed.result })),
+        evidence: { primary: directEvidence.result, hand: handEvidence.result },
+        outbox: { primary: directOutbox.result, transaction: linkedOutbox.result },
+      });
+    });
+  } finally {
+    database.close();
+  }
+}
+
+export async function changeAdmissionArchive(change: 'transaction-identity' | 'publish' | 'publication-identity', probe: ObservedProbe) {
+  const db = await databaseConnection();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(['meta', 'fundingTransactions', 'handSettledPublications'], 'readwrite');
+      transaction.onabort = () => reject(transaction.error);
+      transaction.oncomplete = () => resolve();
+      if (change === 'transaction-identity') {
+        transaction.objectStore('fundingTransactions').put({ ...probe.settlementTransaction, challengeId: 'damaged-challenge' });
+        return;
+      }
+      const publications = transaction.objectStore('handSettledPublications');
+      if (change === 'publication-identity') {
+        const row = publications.get(probe.eventId);
+        row.onsuccess = () => publications.put({ ...row.result, databaseInstanceId: 'damaged-database' });
+        return;
+      }
+      const { databaseInstanceId, outbox, evidence } = probe;
+      const { fundingTransactionId, eventId, event } = outbox;
+      const { committedLedgerVersion, committedRootRevision } = evidence.evidence.outboxItem.event;
+      const authorityReference = JSON.stringify(['s2-06d-hand-settled-authority-v1', databaseInstanceId, fundingTransactionId, eventId]);
+      publications.add({ ...outbox, event, type: 'HandSettled', databaseInstanceId, committedLedgerVersion,
+        committedRootRevision, authorityReference, publicationOrdinal: 1 });
+      const meta = transaction.objectStore('meta');
+      const row = meta.get('database');
+      row.onsuccess = () => meta.put({ ...row.result, nextPublicationOrdinal: 2 });
+    });
+  } finally {
+    db.close();
+  }
 }
 
 export async function verifyProbe(probe: FundingSettlementProbe) {
