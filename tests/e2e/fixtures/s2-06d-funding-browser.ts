@@ -1,9 +1,10 @@
 import { createHandFlowRuntimeHost } from '../../../Src/domain/hand/HandFlowCoordinator';
 import { createChallengeHandLifecycle } from '../../../Src/app/challenge-hand-lifecycle';
-import { createPersistentChallengeFunding } from '../../../Src/app/challenge-funding';
+import { createPersistentChallengeFunding, openHandSettledRecovery } from '../../../Src/app/challenge-funding';
 import {
   FUNDING_DATABASE_NAME, openFundingDatabase, type FundingSettlementProbe, type FundingTransactionRecord,
 } from '../../../Src/app/funding-indexeddb';
+import type { FundingPublicationRecord } from '../../../Src/app/hand-settled-publication';
 import { createStandardCards } from '../../../Src/domain/cards';
 import { getFundingCommitBridge } from '../../../Src/domain/funding/FundingCommitBridge';
 import type { TerminalFundingEvidence } from '../../../Src/domain/funding/FundingTypes';
@@ -19,6 +20,7 @@ type ReceiptPort = NonNullable<ReturnType<Binding['bind']>>;
 type Endpoint = Parameters<Host['createCoordinator']>[0]['endpoints'][number];
 type Selection = Parameters<Coordinator['submitHuman']>[2];
 type Fault = 'none' | 'abort' | 'constraint' | 'revoke-before-write' | 'revoke-after-write' | 'drop-complete';
+type PublicationFault = 'none' | 'before-write' | 'abort' | 'drop-complete' | 'drop-notify';
 type Vector = '170' | 'fold' | 'check' | 'four' | 'odd';
 type OutboxRecord = FundingSettlementProbe['outbox'];
 type EvidenceRecord = Omit<FundingSettlementProbe['evidence'], 'evidence'> & { readonly evidence: TerminalFundingEvidence };
@@ -58,7 +60,8 @@ function randomFor(faces: readonly string[]) {
   };
 }
 
-async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, assembly?: string[]) {
+async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, assembly?: string[],
+  publication?: { fault: PublicationFault; dedicatedWorker: boolean }) {
   const players = vector === '170' ? 3 : vector === 'four' ? 4 : vector === 'odd' ? 5 : 2;
   const stacks = vector === '170' ? [100, 60, 20] : vector === 'four' ? [800, 80, 200, 500] :
     vector === 'odd' ? [7, 7, 7, 3, 3] : [100, 100];
@@ -77,7 +80,12 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
           : [];
   const requests = new Map<string, string>();
   const channels = new Map<string, EventTarget>();
+  const workers: Worker[] = [];
+  const wire: { direction: 'request' | 'reply'; playerId: string; message: unknown }[] = [];
+  const confirmation: { receipt: string | undefined; before: string | undefined; after?: string; lost?: boolean }[] = [];
+  const verifications: { kind: 'funding' | 'publication'; valid: boolean }[] = [];
   const failures: unknown[] = [];
+  const pauseRequests: unknown[] = [];
   let coordinator: Coordinator | undefined;
   let planPort: PlanPort | undefined;
   let receiptPort: ReceiptPort | undefined;
@@ -89,7 +97,14 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
     if (kind === 'human') return { seatId, playerId, kind, endpoint: Object.freeze({}), postHumanDecision(request) {
       requests.set(playerId, request.requestId);
     } };
-    const channel = new EventTarget();
+    const worker = publication?.dedicatedWorker
+      ? new Worker('/tests/e2e/fixtures/hand-flow-test-worker.ts', { type: 'module' })
+      : undefined;
+    if (worker) {
+      workers.push(worker);
+      worker.addEventListener('message', ({ data }) => wire.push({ direction: 'reply', playerId, message: data }));
+    }
+    const channel = worker ?? new EventTarget();
     channels.set(playerId, channel);
     return {
       seatId, playerId, kind, endpoint: channel,
@@ -97,7 +112,12 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
         if (typeof message !== 'object' || !message || !('requestId' in message) || typeof message.requestId !== 'string') {
           throw new Error('The AI decision request lacks its original ID.');
         }
-        requests.set(playerId, message.requestId);
+        if (worker) {
+          wire.push({ direction: 'request', playerId, message });
+          worker.postMessage(message);
+        } else {
+          requests.set(playerId, message.requestId);
+        }
       },
       addMessageListener(listener) { channel.addEventListener('message', listener as EventListener); },
       removeMessageListener(listener) { channel.removeEventListener('message', listener as EventListener); },
@@ -110,6 +130,10 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
       coordinator = createHandFlowRuntimeHost().createCoordinator({
         ...options,
         onFailure(failure) { failures.push(failure); options.onFailure?.(failure); },
+        requestPause(request) {
+          pauseRequests.push(request);
+          options.requestPause?.(request);
+        },
       });
       return coordinator;
     } },
@@ -120,15 +144,42 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
         assembly?.push('registerChallenge');
         settlement = config.settlement;
         if (!settlement) throw new Error('Missing real settlement configuration.');
-        return lifecycle.registerChallenge({ ...config, settlement: {
+        const registered = lifecycle.registerChallenge({ ...config, settlement: {
           ...settlement,
+          verifyFunding(receipt) {
+            const valid = settlement!.verifyFunding(receipt);
+            if (publication) verifications.push({ kind: 'funding', valid });
+            return valid;
+          },
+          verifyPublication(receipt) {
+            const valid = settlement!.verifyPublication(receipt);
+            if (publication) verifications.push({ kind: 'publication', valid });
+            return valid;
+          },
           bind(activeIdentity, activePort, notify) {
             planPort = activePort;
             identity = activeIdentity;
-            receiptPort = settlement!.bind(activeIdentity, activePort, notify);
+            receiptPort = settlement!.bind(activeIdentity, activePort, () => {
+              if (!publication) {
+                notify();
+                return;
+              }
+              const sample: typeof confirmation[number] = {
+                receipt: receiptPort?.read().status, before: registered.ok ? registered.facade.readStatus()?.phase : undefined,
+              };
+              confirmation.push(sample);
+              notify();
+              sample.after = registered.ok ? registered.facade.readStatus()?.phase : undefined;
+              if (publication.fault === 'drop-notify' && sample.receipt === 'PUBLISHED' &&
+                  confirmation.filter(({ receipt }) => receipt === 'PUBLISHED').length === 1) {
+                sample.lost = true;
+                throw new Error('Test caller lost confirmation after C processed the notification.');
+              }
+            });
             return receiptPort;
           },
         } });
+        return registered;
       } };
     },
     challengeId, configurationId: 'd3-browser-fixture', configurationVersion: '1', ruleRevision: 'D01-V1.0',
@@ -156,7 +207,7 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
   }
 
   return {
-    funding,
+    funding, wire, confirmation, verifications, failures,
     open() {
       assembly?.push('requestOpenHand');
       const opened = funding.facade.requestOpenHand();
@@ -166,6 +217,7 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
     finish() {
       if (vector === '170') {
         act('human', { actionType: 'raise', targetTo_u: 90 });
+        if (publication?.dedicatedWorker) return;
         act('ai-1', { actionType: 'call' });
         act('ai-2', { actionType: 'call' });
       } else if (vector === 'fold') {
@@ -198,6 +250,17 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
       }
     },
     revoke() { coordinator!.lifecycle.revokeHand(); },
+    requestPause() {
+      coordinator?.requestPause();
+      return { requests: [...pauseRequests], locks: readAdmissionLocks() };
+    },
+    async close() {
+      try {
+        await funding.close();
+      } finally {
+        for (const worker of workers) worker.terminate();
+      }
+    },
     readyAgain() { settlement?.onPlanReady?.(identity!); },
     ports() {
       const original = planPort?.read();
@@ -215,7 +278,7 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
   };
 }
 
-function watchWrite(fault: Fault, table: Awaited<ReturnType<typeof tableFor>>) {
+function watchWrite(fault: Fault, table: Awaited<ReturnType<typeof tableFor>>, suppressPublication = true) {
   const transaction = IDBDatabase.prototype.transaction;
   const add = IDBObjectStore.prototype.add;
   const complete = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete')!;
@@ -239,6 +302,11 @@ function watchWrite(fault: Fault, table: Awaited<ReturnType<typeof tableFor>>) {
       receipt: table.ports().receipt, at: performance.now() });
   }
   IDBDatabase.prototype.transaction = function (names, mode, options) {
+    if (suppressPublication && this.name === FUNDING_DATABASE_NAME && mode === 'readwrite' &&
+        (typeof names === 'string' ? [names] : Array.from(names)).includes('handSettledPublications')) {
+      // These D3 observations stop after the original finance complete.
+      throw new DOMException('Publication paused for the D3 archive assertions.', 'InvalidStateError');
+    }
     const opened = transaction.call(this, names, mode, options);
     if (this.name !== FUNDING_DATABASE_NAME ||
         !Array.isArray(names) || !stores.every((name) => names.includes(name))) return opened;
@@ -490,7 +558,7 @@ export async function changeAdmissionArchive(
       const row = meta.get('database');
       row.onsuccess = () => {
         const publicationOrdinal = row.result.nextPublicationOrdinal;
-        publications.add({ ...outbox, event, type: 'HandSettled', databaseInstanceId, committedLedgerVersion,
+        publications.add({ ...outbox, event, normalizedEvent: outbox.normalizedEvent, type: 'HandSettled', databaseInstanceId, committedLedgerVersion,
           committedRootRevision, authorityReference, publicationOrdinal });
         meta.put({ ...row.result, nextPublicationOrdinal: publicationOrdinal + 1 });
       };
@@ -597,5 +665,226 @@ export async function runScenario(vector: Vector, fault: Fault, retryAborted = f
         isSecureContext, webLocks: !!navigator.locks } };
   } finally {
     watch.restore();
+  }
+}
+
+function watchPublication(fault: PublicationFault, readPhase?: () => string | undefined) {
+  const nativeTransaction = IDBDatabase.prototype.transaction;
+  const nativeAdd = IDBObjectStore.prototype.add;
+  const onComplete = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete')!;
+  const writes = new WeakSet<IDBTransaction>();
+  const timeline: { event: string; at: number; phase?: string; stores?: string[]; durability?: string }[] = [];
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => { finish = resolve; });
+  const record = (event: string, transaction?: IDBTransaction) => {
+    timeline.push({ event, at: performance.timeOrigin + performance.now(), phase: readPhase?.(),
+      stores: transaction && Array.from(transaction.objectStoreNames), durability: transaction?.durability });
+  };
+  IDBDatabase.prototype.transaction = function (names, mode, options) {
+    const publication = this.name === FUNDING_DATABASE_NAME &&
+      (typeof names === 'string' ? [names] : Array.from(names)).includes('handSettledPublications');
+    if (publication && mode === 'readwrite' && fault === 'before-write') {
+      record('blocked-before-write');
+      finish();
+      throw new DOMException('Test intercepted the start of publication.', 'InvalidStateError');
+    }
+    const native = nativeTransaction.call(this, names, mode, options);
+    if (!publication) return native;
+    if (mode === 'readonly') {
+      native.addEventListener('complete', () => record('readonly-complete', native));
+      return native;
+    }
+    if (mode !== 'readwrite') return native;
+    writes.add(native);
+    record('readwrite', native);
+    native.addEventListener('complete', () => {
+      record('complete', native);
+      finish();
+    });
+    native.addEventListener('abort', () => {
+      record('abort', native);
+      finish();
+    });
+    if (fault === 'drop-complete') {
+      Object.defineProperty(native, 'oncomplete', {
+        configurable: true,
+        get: () => onComplete.get!.call(native),
+        set(callback) {
+          onComplete.set!.call(native, () => {
+            if (typeof callback === 'function') record('dropped-product-complete', native);
+          });
+        },
+      });
+    }
+    return native;
+  };
+  IDBObjectStore.prototype.add = function (value, key) {
+    const request = nativeAdd.call(this, value, key);
+    if (this.name === 'handSettledPublications' && writes.has(this.transaction)) {
+      request.addEventListener('success', () => {
+        record('publication-add-success', this.transaction);
+        if (fault === 'abort') this.transaction.abort();
+      });
+    }
+    return request;
+  };
+  return { done, timeline, restore() {
+    IDBDatabase.prototype.transaction = nativeTransaction;
+    IDBObjectStore.prototype.add = nativeAdd;
+  } };
+}
+
+const livePublications = new Map<string, Awaited<ReturnType<typeof tableFor>>>();
+
+function liveState(table: Awaited<ReturnType<typeof tableFor>>) {
+  return {
+    cStatus: table.funding.facade.readStatus(), ports: table.ports(), funding: table.funding.readFunding(),
+    continuation: table.continue(), confirmation: table.confirmation, verifications: table.verifications,
+    wire: table.wire, failures: table.failures,
+  };
+}
+
+export async function startPublicationScenario(challengeId: string, fault: PublicationFault, dedicatedWorker = false) {
+  const table = await tableFor('170', challengeId, undefined, { fault, dedicatedWorker });
+  livePublications.set(challengeId, table);
+  const finance = watchWrite('none', table, false);
+  const publication = watchPublication(fault, () => table.funding.facade.readStatus()?.phase);
+  try {
+    const hand = table.open();
+    table.finish();
+    const end = await finance.done;
+    const probe = finance.readProbe();
+    if (end !== 'complete' || !probe) throw new Error('Original D3 archive was not completed.');
+    await publication.done;
+    const rows = await readRows();
+    return { hand, probe, rows, state: liveState(table), timeline: publication.timeline, finance: finance.timeline,
+      browser: { userAgent: navigator.userAgent, platform: navigator.platform, origin: location.origin,
+        secure: isSecureContext, webLocks: !!navigator.locks }, locks: await readAdmissionLocks() };
+  } finally {
+    publication.restore();
+    finance.restore();
+  }
+}
+
+export async function retryLivePublication(challengeId: string) {
+  const table = livePublications.get(challengeId);
+  if (!table) throw new Error('No active publication test challenge.');
+  const watch = watchPublication('none', () => table.funding.facade.readStatus()?.phase);
+  try {
+    const results = await Promise.all([table.funding.reconcilePublication(), table.funding.reconcilePublication()]);
+    const rows = await readRows();
+    return { results, rows, state: liveState(table), timeline: watch.timeline };
+  } finally {
+    watch.restore();
+  }
+}
+
+export async function closeLivePublication(challengeId: string) {
+  const table = livePublications.get(challengeId);
+  if (!table) throw new Error('No active publication test challenge.');
+  await table.close();
+  livePublications.delete(challengeId);
+}
+
+export async function pauseLivePublication(challengeId: string) {
+  const table = livePublications.get(challengeId);
+  if (!table) throw new Error('No active publication test challenge.');
+  const { requests, locks } = table.requestPause();
+  return { requests, locks: await locks };
+}
+
+export async function recoverPublication(databaseInstanceId: string, eventId: string, operation: 'read' | 'publish',
+  fault: PublicationFault = 'none', concurrent = false, simulateMissingLocks = false) {
+  const watch = watchPublication(fault);
+  const lockManager = navigator.locks;
+  const originalRequest = lockManager.request;
+  const locks: { event: string; name: string; held?: Awaited<ReturnType<typeof readAdmissionLocks>>; at: number }[] = [];
+  if (concurrent) {
+    lockManager.request = (function (name: string, options: LockOptions, callback: LockGrantedCallback<unknown>) {
+      locks.push({ event: 'requested', name, at: performance.timeOrigin + performance.now() });
+      return originalRequest.call(navigator.locks, name, options, async (lock) => {
+        if (lock) {
+          locks.push({ event: 'acquired', name, held: await readAdmissionLocks(), at: performance.timeOrigin + performance.now() });
+          const barrier = (window as typeof window & { waitForD4ConcurrentLease(): Promise<void> }).waitForD4ConcurrentLease;
+          await barrier();
+          locks.push({ event: 'released-by-test-barrier', name, held: await readAdmissionLocks(),
+            at: performance.timeOrigin + performance.now() });
+        }
+        return callback(lock);
+      });
+    }) as LockManager['request'];
+  }
+  if (simulateMissingLocks) Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+  try {
+    const recovery = await openHandSettledRecovery(databaseInstanceId);
+    const freshC = createChallengeHandLifecycle(createHandFlowRuntimeHost()).facade;
+    try {
+      const discovery = await recovery.discover();
+      const event = discovery.status === 'AVAILABLE' ? discovery.events.find((item) => item.eventId === eventId) : undefined;
+      const result = operation === 'publish' ? await event?.publish() : await event?.read();
+      const copyResult = event ? await { ...event }.publish() : undefined;
+      return { discovery: discovery.status, result, copyResult, freshC: freshC.readStatus(), oldLiveCount: livePublications.size,
+        timeline: watch.timeline, locks };
+    } finally {
+      await recovery.close();
+    }
+  } finally {
+    if (simulateMissingLocks) Reflect.deleteProperty(navigator, 'locks');
+    if (concurrent) lockManager.request = originalRequest;
+    watch.restore();
+  }
+}
+
+export async function readNativePublication(probe: FundingSettlementProbe) {
+  const database = await databaseConnection();
+  try {
+    return await new Promise<{
+      event?: FundingPublicationRecord; transaction?: FundingPublicationRecord; reference?: FundingPublicationRecord;
+      ordinal?: FundingPublicationRecord;
+    }>((resolve, reject) => {
+      const transaction = database.transaction(allStores, 'readonly');
+      const store = transaction.objectStore('handSettledPublications');
+      const event = store.get(probe.eventId);
+      const linked = store.index('fundingTransactionId').get(probe.settlementTransaction.transactionId);
+      let reference: IDBRequest<FundingPublicationRecord> | undefined;
+      let ordinal: IDBRequest<FundingPublicationRecord> | undefined;
+      event.onsuccess = () => {
+        if (event.result) {
+          reference = store.index('authorityReference').get(event.result.authorityReference);
+          ordinal = store.index('publicationOrdinal').get(event.result.publicationOrdinal);
+        }
+      };
+      transaction.onabort = () => reject(transaction.error);
+      transaction.oncomplete = () => resolve({ event: event.result, transaction: linked.result,
+        reference: reference?.result, ordinal: ordinal?.result });
+    });
+  } finally {
+    database.close();
+  }
+}
+
+export async function damagePublicationSource(kind: 'outbox' | 'receipt' | 'database' | 'event', probe: FundingSettlementProbe) {
+  const database = await databaseConnection();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(allStores, 'readwrite');
+      transaction.onabort = () => reject(transaction.error);
+      transaction.oncomplete = () => resolve();
+      if (kind === 'receipt') {
+        transaction.objectStore('fundingTransactions').put({ ...probe.settlementTransaction, planId: 'wrong-plan' });
+        return;
+      }
+      const [storeName, key] = kind === 'database' ? ['meta', 'database'] :
+        kind === 'event' ? ['handSettledPublications', probe.eventId] : ['settlementOutbox', probe.eventId];
+      const store = transaction.objectStore(storeName);
+      const found = store.get(key);
+      found.onsuccess = () => {
+        const changed = kind === 'database' ? { databaseInstanceId: 'wrong-database' } :
+          { normalizedEvent: JSON.stringify({ ...found.result.event, planId: 'wrong-plan' }) };
+        store.put({ ...found.result, ...changed });
+      };
+    });
+  } finally {
+    database.close();
   }
 }

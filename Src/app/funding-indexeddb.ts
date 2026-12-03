@@ -1,5 +1,9 @@
 import { authorizesTerminalFundingWrite } from '../domain/funding/SettlementExecutor';
 import { handSettledEventId, type TerminalFundingEvidence } from '../domain/funding/FundingTypes';
+import {
+  authorizesPublicationWrite, type FundingPublicationDiscovery, type FundingPublicationRecord,
+  type FundingPublicationResult, type VerifiedPublicationSource,
+} from './hand-settled-publication';
 
 export const FUNDING_DATABASE_NAME = 'project01-s2-06d-finance';
 export const FUNDING_DATABASE_VERSION = 1;
@@ -61,20 +65,7 @@ type StoredSettlementEvidence = Omit<FundingSettlementProbe['evidence'], 'eviden
   readonly evidence: TerminalFundingEvidence;
 };
 
-interface StoredPublication {
-  readonly eventId: string;
-  readonly fundingTransactionId: string;
-  readonly challengeId: string;
-  readonly sessionKey: string;
-  readonly handId: string;
-  readonly planId: string;
-  readonly event: unknown;
-  readonly committedLedgerVersion: number;
-  readonly committedRootRevision: number;
-  readonly databaseInstanceId: string;
-  readonly authorityReference: string;
-  readonly publicationOrdinal: number;
-}
+type StoredPublication = Omit<FundingPublicationRecord, 'normalizedEvent'> & { readonly normalizedEvent?: string };
 
 export function createFundingSettlementProbe(databaseInstanceId: string, evidence: TerminalFundingEvidence): FundingSettlementProbe {
   const { identity: { challengeId, sessionKey, handId }, settlementReceipt, outboxItem } = evidence;
@@ -122,13 +113,19 @@ export interface FundingDatabaseReader {
   readonly databaseInstanceId: string;
   verifyDatabaseIdentity(): Promise<boolean>;
   verifySettlement(probe: FundingSettlementProbe): Promise<SettlementVerificationResult>;
+  readPublication(source: VerifiedPublicationSource): Promise<FundingPublicationResult>;
+  discoverPublications(): Promise<FundingPublicationDiscovery>;
   close(): void;
 }
 
-export interface FundingDatabase extends FundingDatabaseReader {
+export interface FundingPublicationDatabase extends FundingDatabaseReader {
+  commitPublication(source: VerifiedPublicationSource, validate: () => boolean): Promise<FundingPublicationResult>;
+  drain(): Promise<void>;
+}
+
+export interface FundingDatabase extends FundingPublicationDatabase {
   canStartChallenge(challengeId: string): Promise<boolean>;
   commitSettlement(evidence: TerminalFundingEvidence, isCurrent: () => boolean): Promise<SettlementCommitResult>;
-  drain(): Promise<void>;
 }
 
 export interface OpenFundingDatabaseOptions {
@@ -138,6 +135,9 @@ export interface OpenFundingDatabaseOptions {
 type CreateDatabaseOptions = OpenFundingDatabaseOptions & { readonly purpose: 'CREATE' };
 type RecoverDatabaseOptions = OpenFundingDatabaseOptions & {
   readonly purpose: 'RECOVER'; readonly expectedDatabaseInstanceId: string;
+};
+type DiscoverDatabaseOptions = OpenFundingDatabaseOptions & {
+  readonly purpose: 'DISCOVER'; readonly expectedDatabaseInstanceId?: string;
 };
 
 function requireId(value: unknown): value is string {
@@ -302,8 +302,11 @@ function validArchivedHand(evidence: TerminalFundingEvidence): boolean {
     exact(action, transactions[index + 2].receipt));
 }
 
-function permitsChallengeStart(
-  challengeId: string,
+function authorityReference(databaseInstanceId: string, fundingTransactionId: string, eventId: string): string {
+  return JSON.stringify(['s2-06d-hand-settled-authority-v1', databaseInstanceId, fundingTransactionId, eventId]);
+}
+
+function validArchive(
   meta: FundingDatabaseMeta,
   transactions: readonly FundingTransactionRecord[],
   evidenceRows: readonly StoredSettlementEvidence[],
@@ -326,7 +329,7 @@ function permitsChallengeStart(
   for (const stored of evidenceRows) {
     const { evidence } = stored;
     if (evidence.schemaVersion !== 1 || evidence.identity.type !== 'SETTLE_HAND' ||
-        evidence.identity.challengeId === challengeId || !validArchivedHand(evidence)) return false;
+        !validArchivedHand(evidence)) return false;
     const probe = createFundingSettlementProbe(meta.databaseInstanceId, evidence);
     const { settlementReceipt: receipt, outboxItem: outbox } = evidence;
     const event = outbox.event;
@@ -359,9 +362,96 @@ function permitsChallengeStart(
       row.fundingTransactionId === event.fundingTransactionId && row.challengeId === event.challengeId &&
       row.sessionKey === event.sessionKey && row.handId === event.handId && row.planId === event.planId &&
       row.committedLedgerVersion === event.committedLedgerVersion && row.committedRootRevision === event.committedRootRevision &&
-      row.authorityReference === JSON.stringify(['s2-06d-hand-settled-authority-v1',
-        meta.databaseInstanceId, event.fundingTransactionId, event.eventId]);
+      row.authorityReference === authorityReference(meta.databaseInstanceId, event.fundingTransactionId, event.eventId);
   });
+}
+
+function freezeOriginal<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    for (const field of Object.values(value)) freezeOriginal(field);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function readArchive(transaction: IDBTransaction) {
+  const fundingTransactions = transaction.objectStore(STORE_TRANSACTIONS);
+  const settlementEvidence = transaction.objectStore(STORE_EVIDENCE);
+  const settlementOutbox = transaction.objectStore(STORE_OUTBOX);
+  const publicationLog = transaction.objectStore(STORE_PUBLICATIONS);
+  const meta = transaction.objectStore(STORE_META).get(META_KEY) as IDBRequest<FundingDatabaseMeta | undefined>;
+  const transactions = fundingTransactions.getAll() as IDBRequest<FundingTransactionRecord[]>;
+  const evidence = settlementEvidence.getAll() as IDBRequest<StoredSettlementEvidence[]>;
+  const outbox = settlementOutbox.getAll() as IDBRequest<FundingSettlementProbe['outbox'][]>;
+  const publications = publicationLog.getAll() as IDBRequest<StoredPublication[]>;
+  return { meta, transactions, evidence, outbox, publications, fundingTransactions, settlementEvidence,
+    settlementOutbox, publicationLog };
+}
+
+function checkIndexKeys<T>(
+  keys: IDBValidKey[], rows: T[], indexKey: (row: T) => IDBValidKey, primaryKey: (row: T) => string,
+): boolean {
+  // A unique index returns its primary keys in index-key order.
+  const expected = [...rows].sort((left, right) => indexedDB.cmp(indexKey(left), indexKey(right)));
+  return keys.length === rows.length && expected.every((row, offset) => keys[offset] === primaryKey(row));
+}
+
+function readPublicationArchive(transaction: IDBTransaction, databaseInstanceId: string) {
+  const { meta, transactions, evidence, outbox, publications, fundingTransactions, settlementEvidence,
+    settlementOutbox, publicationLog } = readArchive(transaction);
+  const transactionKeys = fundingTransactions.index('idempotencyKey').getAllKeys();
+  const handKeys = settlementEvidence.index('handKey').getAllKeys();
+  const outboxKeys = settlementOutbox.index('fundingTransactionId').getAllKeys();
+  const publicationFundingKeys = publicationLog.index('fundingTransactionId').getAllKeys();
+  const publicationReferenceKeys = publicationLog.index('authorityReference').getAllKeys();
+  const publicationOrdinalKeys = publicationLog.index('publicationOrdinal').getAllKeys();
+
+  function verifiedArchive() {
+    const current = meta.result;
+    if (!validMeta(current) || current.databaseInstanceId !== databaseInstanceId) {
+      return { status: 'UNAVAILABLE' as const };
+    }
+    const publicationRows = publications.result;
+    const outboxRows = outbox.result;
+    const originalEventBodies = new Map(outboxRows.map(({ eventId, normalizedEvent }) => [eventId, normalizedEvent]));
+    if (!validArchive(current, transactions.result, evidence.result, outboxRows, publicationRows) ||
+        !checkIndexKeys(transactionKeys.result, transactions.result, (row) => row.idempotencyKey, (row) => row.transactionId) ||
+        !checkIndexKeys(handKeys.result, evidence.result, (row) => row.handKey, (row) => row.fundingTransactionId) ||
+        !checkIndexKeys(outboxKeys.result, outbox.result, (row) => row.fundingTransactionId, (row) => row.eventId) ||
+        !checkIndexKeys(publicationFundingKeys.result, publicationRows, (row) => row.fundingTransactionId, (row) => row.eventId) ||
+        !checkIndexKeys(publicationReferenceKeys.result, publicationRows, (row) => row.authorityReference, (row) => row.eventId) ||
+        !checkIndexKeys(publicationOrdinalKeys.result, publicationRows, (row) => row.publicationOrdinal, (row) => row.eventId) ||
+        !publicationRows.every((row): row is FundingPublicationRecord => completePublication(row, originalEventBodies))) {
+      return { status: 'UNKNOWN' as const };
+    }
+    return { status: 'AVAILABLE' as const, meta: current, evidence: evidence.result, publications: publicationRows };
+  }
+  return { verifiedArchive, last: publicationOrdinalKeys };
+}
+
+type PublicationArchive = ReturnType<ReturnType<typeof readPublicationArchive>['verifiedArchive']>;
+
+function publicationInArchive(archive: PublicationArchive, source: VerifiedPublicationSource):
+  | { readonly status: 'COMMITTED_UNPUBLISHED'; readonly original: TerminalFundingEvidence }
+  | Extract<FundingPublicationResult, { readonly status: 'PUBLISHED' }>
+  | { readonly status: 'UNKNOWN' | 'UNAVAILABLE' } {
+  if (archive.status !== 'AVAILABLE') return archive;
+  if (archive.meta.databaseInstanceId !== source.databaseInstanceId) return { status: 'UNAVAILABLE' };
+  const receipt = source.evidence.settlementReceipt;
+  const original = archive.evidence.find(({ fundingTransactionId }) => fundingTransactionId === receipt.transactionId);
+  if (!original || !exact(original.evidence, source.evidence)) return { status: 'UNKNOWN' };
+  const publication = archive.publications.find(({ eventId }) => eventId === receipt.handSettledEventId);
+  return publication
+    ? { status: 'PUBLISHED', publication: freezeOriginal(publication) }
+    : { status: 'COMMITTED_UNPUBLISHED', original: original.evidence };
+}
+
+function completePublication(
+  publication: StoredPublication, originalEventBodies: ReadonlyMap<string, string>,
+): publication is FundingPublicationRecord {
+  return typeof publication.normalizedEvent === 'string' &&
+    publication.normalizedEvent === originalEventBodies.get(publication.eventId) &&
+    publication.normalizedEvent === JSON.stringify(publication.event);
 }
 
 function readBatch(transaction: IDBTransaction, batch: FundingSettlementProbe) {
@@ -445,10 +535,15 @@ function strictWrite(db: IDBDatabase, stores: string[]): IDBTransaction {
 
 export function openFundingDatabase(options: CreateDatabaseOptions): Promise<FundingDatabase>;
 export function openFundingDatabase(options: RecoverDatabaseOptions): Promise<FundingDatabaseReader>;
-export async function openFundingDatabase(options: CreateDatabaseOptions | RecoverDatabaseOptions): Promise<FundingDatabaseReader> {
+export function openFundingDatabase(options: DiscoverDatabaseOptions): Promise<FundingPublicationDatabase>;
+export async function openFundingDatabase(
+  options: CreateDatabaseOptions | RecoverDatabaseOptions | DiscoverDatabaseOptions,
+): Promise<FundingDatabaseReader> {
   if (!globalThis.indexedDB) throw new FundingDatabaseError('UNAVAILABLE');
-  const expectedId = options.purpose === 'RECOVER' ? options.expectedDatabaseInstanceId : undefined;
-  if (options.purpose === 'RECOVER' && !requireId(expectedId)) throw new FundingDatabaseError('IDENTITY_MISMATCH');
+  const expectedId = options.purpose === 'CREATE' ? undefined : options.expectedDatabaseInstanceId;
+  if ((options.purpose === 'RECOVER' || expectedId !== undefined) && !requireId(expectedId)) {
+    throw new FundingDatabaseError('IDENTITY_MISMATCH');
+  }
   let createdId: string | undefined;
   let request: IDBOpenDBRequest;
   try {
@@ -470,7 +565,7 @@ export async function openFundingDatabase(options: CreateDatabaseOptions | Recov
         fail(new FundingDatabaseError('CORRUPT'));
         return;
       }
-      if (settled || options.purpose === 'RECOVER' || event.oldVersion !== 0) {
+      if (settled || options.purpose !== 'CREATE' || event.oldVersion !== 0) {
         fail(new FundingDatabaseError('UNAVAILABLE'));
         transaction.abort();
         return;
@@ -589,22 +684,134 @@ export async function openFundingDatabase(options: CreateDatabaseOptions | Recov
         // An overlapping snapshot sees the end of earlier archive and publication writes.
         const transaction = db.transaction(stores, 'readonly');
         transaction.onabort = () => resolve(false);
-        const metaRequest = transaction.objectStore(STORE_META).get(META_KEY) as IDBRequest<FundingDatabaseMeta | undefined>;
-        const transactions = transaction.objectStore(STORE_TRANSACTIONS).getAll() as IDBRequest<FundingTransactionRecord[]>;
-        const evidence = transaction.objectStore(STORE_EVIDENCE).getAll() as IDBRequest<StoredSettlementEvidence[]>;
-        const outbox = transaction.objectStore(STORE_OUTBOX).getAll() as IDBRequest<FundingSettlementProbe['outbox'][]>;
-        const publications = transaction.objectStore(STORE_PUBLICATIONS).getAll() as IDBRequest<StoredPublication[]>;
+        const { meta: metaRequest, transactions, evidence, outbox, publications } = readArchive(transaction);
         transaction.oncomplete = () => {
           try {
             const current = metaRequest.result;
             resolve(!closed && validMeta(current) && current.databaseInstanceId === databaseInstanceId &&
-              permitsChallengeStart(challengeId, current, transactions.result, evidence.result, outbox.result, publications.result));
+              !evidence.result.some(({ evidence: row }) => row.identity.challengeId === challengeId) &&
+              validArchive(current, transactions.result, evidence.result, outbox.result, publications.result));
           } catch {
             resolve(false);
           }
         };
       } catch {
         resolve(false);
+      }
+    });
+  }
+
+  function readPublicationState<T>(
+    read: (archive: PublicationArchive) => T,
+  ): Promise<T | { readonly status: 'UNKNOWN' | 'UNAVAILABLE' }> {
+    return new Promise((resolve) => {
+      try {
+        if (closed) {
+          resolve({ status: 'UNAVAILABLE' });
+          return;
+        }
+        // This overlaps a previously queued publication on every store, even when its callback was lost.
+        const transaction = db.transaction(stores, 'readonly');
+        transaction.onabort = () => resolve({ status: 'UNAVAILABLE' });
+        const { verifiedArchive } = readPublicationArchive(transaction, databaseInstanceId);
+        transaction.oncomplete = () => {
+          if (closed) {
+            resolve({ status: 'UNAVAILABLE' });
+            return;
+          }
+          try {
+            resolve(read(verifiedArchive()));
+          } catch {
+            resolve({ status: 'UNKNOWN' });
+          }
+        };
+      } catch {
+        resolve({ status: 'UNAVAILABLE' });
+      }
+    });
+  }
+
+  function readPublication(source: VerifiedPublicationSource): Promise<FundingPublicationResult> {
+    return readPublicationState((archive): FundingPublicationResult => {
+      const result = publicationInArchive(archive, source);
+      return result.status === 'COMMITTED_UNPUBLISHED' ? { status: result.status } : result;
+    });
+  }
+
+  function discoverPublications(): Promise<FundingPublicationDiscovery> {
+    return readPublicationState((archive): FundingPublicationDiscovery => {
+      if (archive.status !== 'AVAILABLE') return archive;
+      const sources = archive.evidence.map(({ evidence }) => freezeOriginal({ databaseInstanceId, evidence }));
+      return { status: 'AVAILABLE', sources: Object.freeze(sources) };
+    });
+  }
+
+  function commitPublication(
+    source: VerifiedPublicationSource, validate: () => boolean,
+  ): Promise<FundingPublicationResult> {
+    return new Promise((resolve) => {
+      let transaction: IDBTransaction;
+      try {
+        if (closed || !authorizesPublicationWrite(source, databaseInstanceId, validate)) {
+          resolve({ status: 'UNAVAILABLE' });
+          return;
+        }
+        // All writers overlap on meta and the log, so each allocation reads the prior committed counter.
+        transaction = strictWrite(db, stores);
+      } catch {
+        resolve({ status: 'UNAVAILABLE' });
+        return;
+      }
+
+      const finished = new Promise<void>((resolveEnd) => {
+        transaction.addEventListener('complete', () => resolveEnd(), { once: true });
+        transaction.addEventListener('abort', () => resolveEnd(), { once: true });
+      });
+      activeWrites.add(finished);
+      void finished.then(() => activeWrites.delete(finished));
+
+      let outcome: FundingPublicationResult = { status: 'UNKNOWN' };
+      transaction.oncomplete = () => resolve(outcome);
+      transaction.onabort = () => { void readPublication(source).then(resolve); };
+      try {
+        const { verifiedArchive, last } = readPublicationArchive(transaction, databaseInstanceId);
+        last.onsuccess = () => {
+          try {
+            const archive = verifiedArchive();
+            if (archive.status !== 'AVAILABLE') {
+              outcome = archive;
+              return;
+            }
+            const current = publicationInArchive(archive, source);
+            if (current.status !== 'COMMITTED_UNPUBLISHED') {
+              outcome = current;
+              return;
+            }
+            const publicationOrdinal = archive.meta.nextPublicationOrdinal;
+            const nextPublicationOrdinal = publicationOrdinal + 1;
+            if (!Number.isSafeInteger(nextPublicationOrdinal)) return;
+            if (closed || !authorizesPublicationWrite(source, databaseInstanceId, validate)) {
+              outcome = { status: 'UNAVAILABLE' };
+              return;
+            }
+
+            const { event, normalizedEvent } = current.original.outboxItem;
+            const { eventId, fundingTransactionId, challengeId, sessionKey, handId, planId,
+              committedLedgerVersion, committedRootRevision } = event;
+            const publication = freezeOriginal({
+              eventId, fundingTransactionId, challengeId, sessionKey, handId, planId, event, normalizedEvent,
+              committedLedgerVersion, committedRootRevision, databaseInstanceId, publicationOrdinal,
+              authorityReference: authorityReference(databaseInstanceId, fundingTransactionId, eventId),
+            } satisfies FundingPublicationRecord);
+            transaction.objectStore(STORE_PUBLICATIONS).add(publication);
+            transaction.objectStore(STORE_META).put({ ...archive.meta, nextPublicationOrdinal });
+            outcome = { status: 'PUBLISHED', publication };
+          } catch {
+            transaction.abort();
+          }
+        };
+      } catch {
+        transaction.abort();
       }
     });
   }
@@ -700,14 +907,18 @@ export async function openFundingDatabase(options: CreateDatabaseOptions | Recov
     databaseInstanceId,
     verifyDatabaseIdentity,
     verifySettlement: (probe) => verifySettlement(probe),
+    readPublication,
+    discoverPublications,
     close() {
       closed = true;
       db.close();
     },
   };
   if (options.purpose === 'RECOVER') return Object.freeze(reader);
-  return Object.freeze({
-    ...reader, canStartChallenge, commitSettlement,
+  const publisher = Object.freeze({
+    ...reader, commitPublication,
     async drain() { await Promise.all(activeWrites); },
   });
+  if (options.purpose === 'DISCOVER') return publisher;
+  return Object.freeze({ ...publisher, canStartChallenge, commitSettlement });
 }

@@ -1,4 +1,5 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import type * as FundingBrowser from './fixtures/s2-06d-funding-browser';
 import type { refuseUntrustedEvidence, runScenario, mutateDatabase, readRows, verifyProbe } from './fixtures/s2-06d-funding-browser';
 import type {
   changeAdmissionArchive, closeAdmissionChallenge, observeChallengeAdmission, readAdmissionArchive, readAdmissionLocks,
@@ -620,4 +621,393 @@ test('admits a new challenge when event IDs in the publication log sort in rever
   await info.attach('publication-log-integrity', { contentType: 'application/json', body: JSON.stringify({
     browserVersion: page.context().browser()?.version(), before, observed, after, locks,
   }, null, 2) });
+});
+
+async function publicationFixture(page: Page, navigate = true) {
+  if (navigate) await openOrigin(page);
+  return page.evaluateHandle(async () => {
+    const fixture: typeof FundingBrowser =
+      // @ts-expect-error TypeScript does not resolve Vite's root-relative module URLs.
+      await import('/tests/e2e/fixtures/s2-06d-funding-browser.ts');
+    return fixture;
+  });
+}
+
+type PublicationBrowser = Awaited<ReturnType<typeof publicationFixture>>;
+type PublicationStart = Awaited<ReturnType<typeof FundingBrowser.startPublicationScenario>>;
+type BrowserRows = PublicationStart['rows'];
+type PublicationState = PublicationStart['state'];
+
+async function startPublication(browser: PublicationBrowser, challengeId: string,
+  fault: Parameters<typeof FundingBrowser.startPublicationScenario>[1] = 'none', dedicatedWorker = false) {
+  const result = await browser.evaluate((fixture, input) =>
+    fixture.startPublicationScenario(input.challengeId, input.fault, input.dedicatedWorker),
+  { challengeId, fault, dedicatedWorker });
+  expect(result.browser).toMatchObject({ secure: true, webLocks: true });
+  expect(result.state.funding.escrows).toMatchObject([{ held_u: 0, status: 'SETTLED' }]);
+  expect(result.state.continuation.ok).toBe(false);
+  expect(result.rows.settlementOutbox).toContainEqual(result.probe.outbox);
+  return result;
+}
+
+function recover(browser: PublicationBrowser, probe: PublicationStart['probe'], operation: 'read' | 'publish',
+  fault?: Parameters<typeof FundingBrowser.recoverPublication>[3], concurrent = false) {
+  return browser.evaluate((fixture, input) =>
+    fixture.recoverPublication(input.databaseInstanceId, input.eventId, input.operation, input.fault, input.concurrent),
+  { databaseInstanceId: probe.databaseInstanceId, eventId: probe.eventId, operation, fault, concurrent });
+}
+
+function closeLive(browser: PublicationBrowser, challengeId: string) {
+  return browser.evaluate((fixture, id) => fixture.closeLivePublication(id), challengeId);
+}
+
+function retryLive(browser: PublicationBrowser, challengeId: string) {
+  return browser.evaluate((fixture, id) => fixture.retryLivePublication(id), challengeId);
+}
+
+function expectFinancePreserved(before: BrowserRows, after: BrowserRows) {
+  expect(after.fundingTransactions).toEqual(before.fundingTransactions);
+  expect(after.settlementEvidence).toEqual(before.settlementEvidence);
+  expect(after.settlementOutbox).toEqual(before.settlementOutbox);
+}
+
+function expectOriginalPublication(rows: BrowserRows, probe: PublicationStart['probe'], ordinal = 1) {
+  const { challengeId, sessionKey, handId, eventId, planId, fundingTransactionId, event, normalizedEvent } = probe.outbox;
+  const expected = {
+    challengeId, sessionKey, handId, eventId, planId, fundingTransactionId, event, normalizedEvent,
+    databaseInstanceId: probe.databaseInstanceId,
+    committedLedgerVersion: probe.evidence.evidence.settlementReceipt.committedLedgerVersion,
+    committedRootRevision: probe.evidence.evidence.settlementReceipt.committedRootRevision,
+    authorityReference: JSON.stringify(['s2-06d-hand-settled-authority-v1', probe.databaseInstanceId,
+      probe.settlementTransaction.transactionId, probe.eventId]),
+    publicationOrdinal: ordinal,
+  };
+  const row = rows.handSettledPublications.find((publication) =>
+    (publication as { eventId: string }).eventId === probe.eventId);
+  expect(row).toMatchObject(expected);
+  return row;
+}
+
+function expectAwaitingPublication(state: PublicationState) {
+  expect(state.cStatus).toMatchObject({ phase: 'READY' });
+  expect(state.ports.receipt).toBe('COMMITTED_UNPUBLISHED');
+  expect(state.verifications).toEqual([]);
+  expect(state.continuation.ok).toBe(false);
+}
+
+function expectDoubleVerification(state: PublicationState) {
+  expect(state.cStatus).toMatchObject({ phase: 'SETTLED' });
+  expect(state.ports.receipt).toBe('PUBLISHED');
+  expect(state.verifications.slice(0, 2)).toEqual([{ kind: 'funding', valid: true }, { kind: 'publication', valid: true }]);
+  expect(state.verifications.every(({ valid }) => valid)).toBe(true);
+  expect(state.confirmation.filter(({ receipt, before }) => receipt === 'PUBLISHED' && before === 'READY')).toMatchObject([
+    { receipt: 'PUBLISHED', before: 'READY', after: 'SETTLED' },
+  ]);
+}
+
+async function attachPublication(info: TestInfo, page: Page, data: unknown) {
+  await info.attach('native-hand-settled-publication', {
+    contentType: 'application/json',
+    body: JSON.stringify({ browserVersion: page.context().browser()?.version(), data }, null, 2),
+  });
+}
+
+test('D4 A closes before publication and resumes only the original archived event', async ({ page, context }, info) => {
+  const browser = await publicationFixture(page);
+  const started = await startPublication(browser, 'd4-close-before', 'before-write');
+  expectAwaitingPublication(started.state);
+  expect(started.rows.handSettledPublications).toEqual([]);
+  expect(started.rows.meta).toMatchObject([{ nextPublicationOrdinal: 1 }]);
+  await page.close();
+
+  const newPage = await context.newPage();
+  const reloaded = await publicationFixture(newPage);
+  await expect.poll(() => reloaded.evaluate((fixture) => fixture.readAdmissionLocks()))
+    .toEqual({ held: [], pending: [] });
+  const result = await recover(reloaded, started.probe, 'publish');
+  const rows = await reloaded.evaluate((fixture) => fixture.readRows());
+  expect(result).toMatchObject({ discovery: 'AVAILABLE', result: { status: 'PUBLISHED' }, oldLiveCount: 0 });
+  expect(result.freshC).toBeUndefined();
+  expect(result.copyResult?.status).toBe('UNAVAILABLE');
+  expectOriginalPublication(rows, started.probe);
+  expect(rows.meta).toMatchObject([{ nextPublicationOrdinal: 2 }]);
+  expectFinancePreserved(started.rows, rows);
+  await attachPublication(info, newPage, { started, result, rows });
+});
+
+test('D4 B/H preserves C acceptance when the outer notification fails and deduplicates repeated calls', async ({ page }, info) => {
+  const browser = await publicationFixture(page);
+  const started = await startPublication(browser, 'd4-notify-replay', 'drop-notify');
+  expectDoubleVerification(started.state);
+  expect(started.state.confirmation).toContainEqual({ receipt: 'COMMITTED_UNPUBLISHED', before: 'READY', after: 'READY' });
+  expect(started.state.confirmation).toContainEqual(expect.objectContaining({ lost: true, after: 'SETTLED' }));
+  expect(started.timeline).toContainEqual(expect.objectContaining({ event: 'complete', phase: 'READY' }));
+  expectOriginalPublication(started.rows, started.probe);
+
+  const retried = await retryLive(browser, started.probe.challengeId);
+  expect(retried.results.map(({ status }) => status)).toEqual(['PUBLISHED', 'PUBLISHED']);
+  expectDoubleVerification(retried.state);
+  expect(retried.rows).toEqual(started.rows);
+  const native = await browser.evaluate((fixture, probe) => fixture.readNativePublication(JSON.parse(probe)),
+    JSON.stringify(started.probe));
+  expect(native.event).toEqual(started.rows.handSettledPublications[0]);
+  expect(native.transaction).toEqual(native.event);
+  expect(native.reference).toEqual(native.event);
+  expect(native.ordinal).toEqual(native.event);
+  await attachPublication(info, page, { started, retried, native });
+});
+
+test('D4 C aborts native publication after request success and only then retries the original event', async ({ page }, info) => {
+  const browser = await publicationFixture(page);
+  const started = await startPublication(browser, 'd4-abort-publication', 'abort');
+  expect(started.timeline.filter(({ event }) => event !== 'readonly-complete').map(({ event }) => event))
+    .toEqual(['readwrite', 'publication-add-success', 'abort']);
+  expectAwaitingPublication(started.state);
+  expect(started.rows.handSettledPublications).toEqual([]);
+  expect(started.rows.meta).toMatchObject([{ nextPublicationOrdinal: 1 }]);
+
+  const retried = await retryLive(browser, started.probe.challengeId);
+  expect(retried.results.map(({ status }) => status)).toEqual(['PUBLISHED', 'PUBLISHED']);
+  expectDoubleVerification(retried.state);
+  expectOriginalPublication(retried.rows, started.probe);
+  expect(retried.rows.meta).toMatchObject([{ nextPublicationOrdinal: 2 }]);
+  expectFinancePreserved(started.rows, retried.rows);
+  expect(retried.state.funding).toEqual(started.state.funding);
+  await attachPublication(info, page, { started, retried });
+});
+
+test('D4 D verifies the original publication when native complete never reaches the application', async ({ page }, info) => {
+  const browser = await publicationFixture(page);
+  const started = await startPublication(browser, 'd4-drop-complete', 'drop-complete');
+  expect(started.timeline).toContainEqual(expect.objectContaining({ event: 'dropped-product-complete', phase: 'READY' }));
+  expect(started.state.cStatus?.phase).toBe('READY');
+  expectOriginalPublication(started.rows, started.probe);
+
+  const retried = await retryLive(browser, started.probe.challengeId);
+  expect(retried.results.map(({ status }) => status)).toEqual(['PUBLISHED', 'PUBLISHED']);
+  expect(retried.timeline).toContainEqual(expect.objectContaining({ event: 'readonly-complete' }));
+  expect(retried.timeline.map(({ event }) => event)).not.toContain('publication-add-success');
+  expectDoubleVerification(retried.state);
+  expect(retried.rows).toEqual(started.rows);
+  await attachPublication(info, page, { started, retried });
+});
+
+for (const fault of ['none', 'drop-complete'] as const) {
+  test(`D4 E reuses authoritative history after immediate refresh (${fault})`, async ({ page }, info) => {
+    const browser = await publicationFixture(page);
+    const started = await startPublication(browser, 'd4-refresh-published', fault);
+    if (fault === 'none') expectDoubleVerification(started.state);
+    else expect(started.state.cStatus?.phase).toBe('READY');
+    expectOriginalPublication(started.rows, started.probe);
+    await page.reload();
+
+    const refreshed = await publicationFixture(page, false);
+    const checked = await recover(refreshed, started.probe, 'read');
+    const replayed = await recover(refreshed, started.probe, 'publish');
+    const rows = await refreshed.evaluate((fixture) => fixture.readRows());
+    expect(checked.result).toMatchObject({ status: 'PUBLISHED' });
+    expect(replayed.result).toEqual(checked.result);
+    expect(checked.freshC).toBeUndefined();
+    expect(checked.oldLiveCount).toBe(0);
+    expect(replayed.freshC).toBeUndefined();
+    expect(rows).toEqual(started.rows);
+    await attachPublication(info, page, { started, checked, replayed, rows });
+  });
+}
+
+test('D4 F requires the original challenge lock and publishes a two-tab race only once', async ({ page, context }, info) => {
+  const owner = await publicationFixture(page);
+  const pending = await startPublication(owner, 'd4-race-same-event', 'before-write');
+  const leftPage = await context.newPage();
+  const rightPage = await context.newPage();
+  const left = await publicationFixture(leftPage);
+  const right = await publicationFixture(rightPage);
+  const readWhileOwned = await recover(left, pending.probe, 'read');
+  const writeWhileOwned = await recover(right, pending.probe, 'publish');
+  expect(readWhileOwned.result?.status).toBe('COMMITTED_UNPUBLISHED');
+  expect(writeWhileOwned.result?.status).toBe('COMMITTED_UNPUBLISHED');
+  expect(writeWhileOwned.timeline.map(({ event }) => event)).not.toContain('readwrite');
+  const pauseRequest = await owner.evaluate((fixture, id) => fixture.pauseLivePublication(id), pending.probe.challengeId);
+  expect(pauseRequest.requests).toMatchObject([{ sessionKey: pending.probe.sessionKey, handId: pending.probe.handId }]);
+  expectLocks(pauseRequest.locks, pending.probe.databaseInstanceId, [pending.probe.challengeId]);
+  const afterPauseRequest = await recover(left, pending.probe, 'publish');
+  expect(afterPauseRequest.result?.status).toBe('COMMITTED_UNPUBLISHED');
+  expect(afterPauseRequest.timeline.map(({ event }) => event)).not.toContain('readwrite');
+  await closeLive(owner, pending.probe.challengeId);
+  await page.close();
+  await expect.poll(() => left.evaluate((fixture) => fixture.readAdmissionLocks()))
+    .toEqual({ held: [], pending: [] });
+
+  const race = await Promise.all([recover(left, pending.probe, 'publish'), recover(right, pending.probe, 'publish')]);
+  expect(race.some(({ result }) => result?.status === 'PUBLISHED')).toBe(true);
+  const settled = await Promise.all([recover(left, pending.probe, 'read'), recover(right, pending.probe, 'read')]);
+  expect(settled[0].result).toMatchObject({ status: 'PUBLISHED' });
+  expect(settled[1].result).toEqual(settled[0].result);
+  expect(race.flatMap(({ timeline }) => timeline).filter(({ event }) => event === 'publication-add-success')).toHaveLength(1);
+  const rows = await left.evaluate((fixture) => fixture.readRows());
+  expect(rows.handSettledPublications).toHaveLength(1);
+  expectOriginalPublication(rows, pending.probe);
+  expect(rows.meta).toMatchObject([{ nextPublicationOrdinal: 2 }]);
+  expectFinancePreserved(pending.rows, rows);
+  await attachPublication(info, leftPage, { pending, readWhileOwned, writeWhileOwned, pauseRequest, afterPauseRequest,
+    race, settled, rows });
+});
+
+for (const fault of ['none', 'abort'] as const) {
+  test(`D4 G allocates global ordinals to simultaneous independent challenges (${fault})`, async ({ page, context }, info) => {
+    const rightPage = await context.newPage();
+    const left = await publicationFixture(page);
+    const right = await publicationFixture(rightPage);
+    const first = await startPublication(left, 'd4-global-z', 'before-write');
+    const second = await startPublication(right, 'd4-global-a', 'before-write');
+    expect(first.probe.databaseInstanceId).toBe(second.probe.databaseInstanceId);
+    expectLocks(second.locks, second.probe.databaseInstanceId, [first.probe.challengeId, second.probe.challengeId]);
+    await Promise.all([closeLive(left, first.probe.challengeId), closeLive(right, second.probe.challengeId)]);
+
+    let unblock!: () => void;
+    const bothLeases = new Promise<void>((resolve) => { unblock = resolve; });
+    let leases = 0;
+    const awaitPeer = () => {
+      if (++leases === 2) unblock();
+      return bothLeases;
+    };
+    await Promise.all([page.exposeFunction('waitForD4ConcurrentLease', awaitPeer),
+      rightPage.exposeFunction('waitForD4ConcurrentLease', awaitPeer)]);
+    const race = await Promise.all([recover(left, first.probe, 'publish', fault, true),
+      recover(right, second.probe, 'publish', 'none', true)]);
+    for (const contender of race) {
+      const release = contender.locks.find(({ event }) => event === 'released-by-test-barrier');
+      expect(release?.held?.held).toHaveLength(2);
+      expect(contender.timeline).toContainEqual(expect.objectContaining({
+        event: 'readwrite', stores: expect.arrayContaining(['meta', 'handSettledPublications']),
+      }));
+    }
+
+    const intermediate = await right.evaluate((fixture) => fixture.readRows());
+    expectFinancePreserved(second.rows, intermediate);
+    let retry;
+    if (fault === 'abort') {
+      expect(race[0].timeline).toContainEqual(expect.objectContaining({ event: 'abort' }));
+      expect(race[0].result?.status).toBe('COMMITTED_UNPUBLISHED');
+      expect(intermediate.handSettledPublications).toHaveLength(1);
+      expect(intermediate.meta).toMatchObject([{ nextPublicationOrdinal: 2 }]);
+      expectOriginalPublication(intermediate, second.probe);
+      retry = await recover(left, first.probe, 'publish');
+      expect(retry.result?.status).toBe('PUBLISHED');
+    }
+    const rows = await right.evaluate((fixture) => fixture.readRows());
+    const ordinals = rows.handSettledPublications.map((row) => row as { eventId: string; publicationOrdinal: number });
+    expect(ordinals.map(({ publicationOrdinal }) => publicationOrdinal).sort()).toEqual([1, 2]);
+    expectOriginalPublication(rows, first.probe, ordinals.find(({ eventId }) => eventId === first.probe.eventId)?.publicationOrdinal);
+    expectOriginalPublication(rows, second.probe, ordinals.find(({ eventId }) => eventId === second.probe.eventId)?.publicationOrdinal);
+    expect(rows.meta).toMatchObject([{ nextPublicationOrdinal: 3 }]);
+    expectFinancePreserved(second.rows, rows);
+    expectAdmitted(await right.evaluate((fixture) => fixture.startAdmissionChallenge('d4-global-fresh')));
+    await right.evaluate((fixture) => fixture.closeAdmissionChallenge('d4-global-fresh'));
+    await attachPublication(info, page, { first, second, race, intermediate, retry, rows });
+  });
+}
+
+for (const damage of ['outbox', 'receipt', 'database', 'event'] as const) {
+  test(`D4 I refuses publication or confirmation after ${damage} inconsistency`, async ({ page, context }, info) => {
+    const source = await publicationFixture(page);
+    const started = await startPublication(source, 'd4-damaged-source', damage === 'event' ? 'none' : 'before-write');
+    await closeLive(source, started.probe.challengeId);
+    const checkPage = await context.newPage();
+    const browser = await publicationFixture(checkPage);
+    await browser.evaluate((fixture, input) => fixture.damagePublicationSource(input.damage, JSON.parse(input.probe)),
+      { damage, probe: JSON.stringify(started.probe) });
+    const before = await browser.evaluate((fixture) => fixture.readRows());
+    const rejected = await recover(browser, started.probe, 'publish');
+    const after = await browser.evaluate((fixture) => fixture.readRows());
+    expect(['UNKNOWN', 'UNAVAILABLE']).toContain(rejected.result?.status ?? rejected.discovery);
+    expect(rejected.timeline.map(({ event }) => event)).not.toContain('publication-add-success');
+    expect(rejected.freshC).toBeUndefined();
+    expect(after).toEqual(before);
+    await attachPublication(info, checkPage, { started, before, rejected, after });
+  });
+}
+
+for (const damage of ['partial', 'delete'] as const) {
+  test(`D4 J freezes unresolved recovery in the original library (${damage})`, async ({ page }, info) => {
+    const source = await publicationFixture(page);
+    const started = await startPublication(source, 'd4-unknown-source', 'before-write');
+    await closeLive(source, started.probe.challengeId);
+    await page.reload();
+    const browser = await publicationFixture(page, false);
+    await browser.evaluate((fixture, input) => fixture.mutateDatabase(input.damage, JSON.parse(input.probe)),
+      { damage, probe: JSON.stringify(started.probe) });
+    const rejected = await recover(browser, started.probe, 'publish');
+    expect(['UNKNOWN', 'UNAVAILABLE']).toContain(rejected.result?.status ?? rejected.discovery);
+    expect(rejected.timeline.map(({ event }) => event)).not.toContain('readwrite');
+    expect(rejected.freshC).toBeUndefined();
+    const proof = damage === 'delete' ? await page.evaluate(async () => await indexedDB.databases()) :
+      await browser.evaluate((fixture) => fixture.readRows());
+    if (damage === 'delete') expect(proof).toEqual([]);
+    else expect(proof).toMatchObject({ handSettledPublications: [], meta: [{ nextPublicationOrdinal: 1 }] });
+    await attachPublication(info, page, { started, rejected, proof });
+  });
+}
+
+test('D4 I preserves historical C acceptance and closes its receipt port after later corruption', async ({ page }, info) => {
+  const browser = await publicationFixture(page);
+  const started = await startPublication(browser, 'd4-lost-live-proof');
+  expectDoubleVerification(started.state);
+  await browser.evaluate((fixture, probe) => fixture.damagePublicationSource('event', JSON.parse(probe)),
+    JSON.stringify(started.probe));
+  const damaged = await browser.evaluate((fixture) => fixture.readRows());
+  const retried = await retryLive(browser, started.probe.challengeId);
+  expect(retried.results.map(({ status }) => status)).toEqual(['UNKNOWN', 'UNKNOWN']);
+  expect(retried.state.ports.receipt).toBe('UNAVAILABLE');
+  expect(retried.state.cStatus?.phase).toBe('SETTLED');
+  expect(retried.state.continuation.ok).toBe(false);
+  expect(retried.rows).toEqual(damaged);
+  expectFinancePreserved(started.rows, retried.rows);
+  expect(retried.timeline.map(({ event }) => event)).not.toContain('readwrite');
+  await attachPublication(info, page, { started, damaged, retried });
+});
+
+test('D4 J keeps authorized historical reads when the Web Locks API is unavailable', async ({ page }, info) => {
+  const browser = await publicationFixture(page);
+  const started = await startPublication(browser, 'd4-missing-web-locks', 'before-write');
+  await closeLive(browser, started.probe.challengeId);
+  const result = await browser.evaluate((fixture, identity) => fixture.recoverPublication(
+    identity.databaseInstanceId, identity.eventId, 'publish', 'none', false, true),
+  { databaseInstanceId: started.probe.databaseInstanceId, eventId: started.probe.eventId });
+  expect(result.discovery).toBe('AVAILABLE');
+  expect(result.result?.status).toBe('COMMITTED_UNPUBLISHED');
+  expect(result.timeline.map(({ event }) => event)).not.toContain('readwrite');
+  const rows = await browser.evaluate((fixture) => fixture.readRows());
+  expect(rows).toEqual(started.rows);
+  await attachPublication(info, page, { started, result, rows });
+});
+
+test('D4 Worker drives original approved 170u money through production composition and C dual verification', async ({ page }, info) => {
+  const browser = await publicationFixture(page);
+  const started = await startPublication(browser, 'd4-worker-170', 'none', true);
+  expectDoubleVerification(started.state);
+  expectOriginalPublication(started.rows, started.probe);
+  expect(started.rows.handSettledPublications).toHaveLength(1);
+  const { entries } = started.probe.evidence.evidence;
+  expect(entries.filter(({ type }) => type === 'ACTION')).toMatchObject([
+    { playerId: 'human', amount_u: 90 }, { playerId: 'ai-1', amount_u: 59 }, { playerId: 'ai-2', amount_u: 18 },
+  ]);
+  expect(entries.filter(({ type }) => type === 'REFUND' || type === 'PAYOUT')).toMatchObject([
+    { type: 'REFUND', playerId: 'human', amount_u: 30 },
+    { type: 'PAYOUT', playerId: 'ai-2', amount_u: 60, potIndex: 0 },
+    { type: 'PAYOUT', playerId: 'ai-1', amount_u: 80, potIndex: 1 },
+  ]);
+  expect(balances(started.state.funding)).toEqual({ human: 40, 'ai-1': 80, 'ai-2': 60 });
+  const workers = page.workers().map((worker) => worker.url());
+  expect(workers).toHaveLength(2);
+  expect(workers.every((worker) => worker.endsWith('/tests/e2e/fixtures/hand-flow-test-worker.ts'))).toBe(true);
+  expect(started.state.wire.filter(({ direction }) => direction === 'request').map(({ playerId }) => playerId))
+    .toEqual(['ai-1', 'ai-2']);
+  for (const playerId of ['ai-1', 'ai-2']) {
+    const replies = started.state.wire.filter((message) => message.direction === 'reply' && message.playerId === playerId);
+    expect(replies).toContainEqual(expect.objectContaining({ message: expect.objectContaining({ actorId: 'human' }) }));
+    expect(replies.filter(({ message }) => (message as { selection?: { actionType?: string } })
+      .selection?.actionType === 'call')).toHaveLength(2);
+  }
+  await attachPublication(info, page, { started, workers });
 });

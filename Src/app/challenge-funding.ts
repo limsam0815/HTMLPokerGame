@@ -7,6 +7,10 @@ import type { EventCursor } from '../domain/hand';
 import { createPositionSnapshot, type PositionSnapshot } from '../domain/positions';
 import { isPhysicalSeatId, type PhysicalSeatId, type SeatMap } from '../domain/seat-map';
 import { createFundingSettlementProbe, openFundingDatabase } from './funding-indexeddb';
+import {
+  createHandSettledPublisher, createHandSettledRecovery, fundingChallengeLockName,
+  type FundingConfirmation, type FundingPublicationResult, type PublicationConfirmation, type PublishedSettlement,
+} from './hand-settled-publication';
 
 type Refusal = { readonly ok: false; readonly code: string };
 type OpenResult = Refusal | { readonly ok: true; readonly identity: HandFundingIdentity };
@@ -59,7 +63,8 @@ function sameHand(left: HandFundingIdentity | undefined, right: HandFundingIdent
 }
 
 type SettlementStatus = ReturnType<BoundTerminalFunding['read']>['status'];
-type FundingConfirmation = Parameters<BoundTerminalFunding['verifyFunding']>[0];
+type LifecycleSettlementRead = { readonly status: SettlementStatus } | PublishedSettlement;
+type PublicationStorage = Parameters<typeof createHandSettledPublisher>[0]['storage'];
 const pending = Object.freeze({ status: 'PENDING' as const });
 const unavailable = Object.freeze({ status: 'UNAVAILABLE' as const });
 const unauthorized = Object.freeze({ status: 'UNAUTHORIZED' as const });
@@ -81,10 +86,10 @@ interface ChallengeFundingOptions<Input extends CoordinatorInput, Runtime extend
         canContinue(): false;
         readonly settlement: {
           bind(identity: HandFundingIdentity, planPort: SettlementPlanReadPort, notify: () => void):
-            { read(): { readonly status: SettlementStatus } };
+            { read(): LifecycleSettlementRead };
           onPlanReady?(identity: HandFundingIdentity): void;
           verifyFunding(receipt: FundingConfirmation): boolean;
-          verifyPublication(): false;
+          verifyPublication(publication: PublicationConfirmation): boolean;
         };
       }): Refusal | { readonly ok: true; readonly facade: Public };
     };
@@ -106,13 +111,15 @@ interface ChallengeFundingOptions<Input extends CoordinatorInput, Runtime extend
 export function createChallengeFunding<Input extends CoordinatorInput, Runtime extends Coordinator, Public extends Facade>(
   options: ChallengeFundingOptions<Input, Runtime, Public>,
 ) {
-  const { stop: _stop, reconcileSettlement: _reconcile, ...funding } = assembleChallengeFunding(options);
+  const { stop: _stop, reconcileSettlement: _reconcile, reconcilePublication: _publication, ...funding } =
+    assembleChallengeFunding(options);
   return Object.freeze(funding);
 }
 
 function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extends Coordinator, Public extends Facade>(
   options: ChallengeFundingOptions<Input, Runtime, Public>,
   persistence?: TerminalFundingPersistence,
+  publicationStorage?: PublicationStorage,
 ) {
   const { host, createLifecycle, challengeId, configurationId, configurationVersion, ruleRevision, randomSource,
     seatMap, endpoints, startingStacks, openingKey, handId, onBind } = options;
@@ -141,6 +148,8 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
     readonly epoch: number;
     readonly terminal?: BoundTerminalFunding;
     readonly notify: () => void;
+    readonly planPort: SettlementPlanReadPort;
+    readonly readCurrentTerminal: () => CurrentFundingTerminal | undefined;
   } | undefined;
   let admitted = false;
   let blocked = false;
@@ -149,6 +158,7 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
   let originalIntent: string | undefined;
   let storageUnavailable = false;
   let settlementNotified = false;
+  let publisher: ReturnType<typeof createHandSettledPublisher> | undefined;
 
   function readSettlement() {
     const result = binding?.terminal?.read();
@@ -166,7 +176,38 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
   function notifySettlement(current: NonNullable<typeof binding>, status: SettlementStatus): void {
     if (status !== 'COMMITTED_UNPUBLISHED' || settlementNotified) return;
     settlementNotified = true;
-    current.notify();
+    try { current.notify(); } catch { /* The committed D3 evidence is still readable. */ }
+  }
+
+  function publisherFor(current: NonNullable<typeof binding>) {
+    if (publisher) return publisher;
+    const committed = current.terminal?.read();
+    if (!persistence || !publicationStorage || committed?.status !== 'COMMITTED_UNPUBLISHED') return;
+    const { evidence, receipt } = committed;
+    const originalTerminal = current.readCurrentTerminal();
+    if (!originalTerminal || !sameHand(evidence.identity, current.identity)) return;
+
+    publisher = createHandSettledPublisher({
+      source: Object.freeze({ databaseInstanceId: persistence.databaseInstanceId, evidence }),
+      receipt,
+      storage: publicationStorage,
+      isCurrent() {
+        if (blocked || !admitted || binding !== current || !persistence.hasOwnership() ||
+            current.terminal?.read() !== committed) return false;
+        const terminal = current.readCurrentTerminal();
+        const planState = current.planPort.read();
+        return terminal?.epoch === current.epoch && terminal.handoff === originalTerminal.handoff &&
+          planState.status === 'READY' && planState.plan === evidence.plan;
+      },
+      verifyFunding: (candidate) => current.terminal?.verifyFunding(candidate) ?? false,
+      notify: current.notify,
+    });
+    return publisher;
+  }
+
+  async function reconcilePublication(): Promise<FundingPublicationResult> {
+    if (!binding) return unavailable;
+    return await publisherFor(binding)?.reconcile() ?? unavailable;
   }
 
   async function reconcileSettlement() {
@@ -174,6 +215,7 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
     if (current?.terminal) {
       const result = await current.terminal.reconcile();
       notifySettlement(current, result.status);
+      if (result.status === 'COMMITTED_UNPUBLISHED' && !blocked) void publisherFor(current)?.publish();
     }
     return readSettlement();
   }
@@ -217,24 +259,24 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
           throw new Error('Invalid opening receipt binding.');
         }
         onBind?.(identity);
-        const terminal = persistence && funding.settlement.bindTerminalPlan({
-          identity, planPort,
-          readCurrentTerminal() {
-            const handoff = runtime?.getTerminalHandoff?.();
-            const liveEpoch = runtime?.lifecycle.requestHandPermit();
-            const status = runtime?.getStatus();
-            if (!handoff || liveEpoch !== epoch || status?.version !== handoff.version ||
-                status.cursor.sessionKey !== handoff.cursor.sessionKey || status.cursor.seq !== handoff.cursor.seq) return;
-            return { handoff, epoch };
-          },
-        });
+        const boundRuntime = runtime;
+        function readCurrentTerminal() {
+          if (runtime !== boundRuntime) return;
+          const handoff = boundRuntime?.getTerminalHandoff?.();
+          const liveEpoch = boundRuntime?.lifecycle.requestHandPermit();
+          const status = boundRuntime?.getStatus();
+          if (!handoff || liveEpoch === undefined || liveEpoch !== epoch || status?.version !== handoff.version ||
+              status.cursor.sessionKey !== handoff.cursor.sessionKey || status.cursor.seq !== handoff.cursor.seq) return;
+          return { handoff, epoch: liveEpoch };
+        }
+        const terminal = persistence && funding.settlement.bindTerminalPlan({ identity, planPort, readCurrentTerminal });
         if (persistence && !terminal) throw new Error('Invalid terminal funding source binding.');
         const port = Object.freeze({
-          read(): { readonly status: SettlementStatus } {
-            return this === port ? { status: readSettlement().status } : unauthorized;
+          read(): LifecycleSettlementRead {
+            return this === port ? publisher?.read() ?? { status: readSettlement().status } : unauthorized;
           },
         });
-        binding = Object.freeze({ identity, epoch, terminal, notify });
+        binding = Object.freeze({ identity, epoch, terminal, notify, planPort, readCurrentTerminal });
         return port;
       },
       onPlanReady(identity: HandFundingIdentity) {
@@ -245,10 +287,11 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
           if (blocked || !admitted || binding !== current) return;
           const result = await current.terminal!.settle();
           notifySettlement(current, result.status);
+          if (result.status === 'COMMITTED_UNPUBLISHED' && !blocked) await publisherFor(current)?.publish();
         }).catch(() => stop());
       },
-      verifyFunding: (receipt: FundingConfirmation) => binding?.terminal?.verifyFunding(receipt) ?? false,
-      verifyPublication: () => binding?.terminal?.verifyPublication() ?? false,
+      verifyFunding: (receipt: FundingConfirmation) => publisher?.verifyFunding(receipt) ?? false,
+      verifyPublication: (publication: PublicationConfirmation) => publisher?.verifyPublication(publication) ?? false,
     }),
   });
   if (!registration.ok) {
@@ -319,7 +362,7 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
     facade, readFunding: funding.readFunding, readOpeningReceipt: funding.readOpeningReceipt,
     readOpeningEvidence: funding.readOpeningEvidence, readOwnerRevision: funding.readOwnerRevision,
     readCoordinatorRevision: funding.readCoordinatorRevision,
-    readSettlement, reconcileSettlement, stop,
+    readSettlement, reconcileSettlement, reconcilePublication, stop,
   });
 }
 
@@ -337,7 +380,7 @@ export async function createPersistentChallengeFunding<
     stop?.();
   } });
   const { databaseInstanceId } = database;
-  const lockName = JSON.stringify(['s2-06d-v1', 'challenge-lock', databaseInstanceId, options.challengeId]);
+  const lockName = fundingChallengeLockName(databaseInstanceId, options.challengeId);
   let signalOwnership!: (locked: boolean) => void;
   const acquired = new Promise<boolean>((resolve) => { signalOwnership = resolve; });
   let release!: () => void;
@@ -364,17 +407,21 @@ export async function createPersistentChallengeFunding<
       async verify(evidence: TerminalFundingEvidence) {
         return database.verifySettlement(createFundingSettlementProbe(databaseInstanceId, evidence));
       },
-    }));
+    }), database);
     stop = block;
     let closing: Promise<void> | undefined;
     return Object.freeze({ ...funding, databaseInstanceId, reconcileSettlement,
       close() {
         if (closing) return closing;
         block();
-        closing = database.drain().then(reconcileSettlement).then(() => undefined).finally(() => {
-          database.close();
-          release();
-        }).then(() => lockTask);
+        closing = database.drain()
+          .then(reconcileSettlement)
+          .then(funding.reconcilePublication)
+          .finally(() => {
+            database.close();
+            release();
+          })
+          .then(() => lockTask);
         return closing;
       },
     });
@@ -382,5 +429,16 @@ export async function createPersistentChallengeFunding<
     database.close();
     release();
     throw error;
+  }
+}
+
+// Entry for the trusted startup layer. Only history-scoped event capabilities leave this composition.
+export async function openHandSettledRecovery(expectedDatabaseInstanceId?: string) {
+  try {
+    const storage = await openFundingDatabase({ purpose: 'DISCOVER', expectedDatabaseInstanceId });
+    const locks = globalThis.isSecureContext ? globalThis.navigator?.locks : undefined;
+    return createHandSettledRecovery(storage, locks);
+  } catch {
+    return createHandSettledRecovery();
   }
 }
