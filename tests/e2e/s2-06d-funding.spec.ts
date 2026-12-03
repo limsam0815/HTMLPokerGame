@@ -1,7 +1,7 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import type { refuseUntrustedEvidence, runScenario, mutateDatabase, readRows, verifyProbe } from './fixtures/s2-06d-funding-browser';
 import type {
-  changeAdmissionArchive, closeAdmissionChallenge, readAdmissionArchive, readAdmissionLocks,
+  changeAdmissionArchive, closeAdmissionChallenge, observeChallengeAdmission, readAdmissionArchive, readAdmissionLocks,
   settleAdmissionChallenge, startAdmissionChallenge,
 } from './fixtures/s2-06d-funding-browser';
 
@@ -291,6 +291,7 @@ async function admissionFixture(page: Page) {
     const fixture: {
       changeAdmissionArchive: typeof changeAdmissionArchive;
       closeAdmissionChallenge: typeof closeAdmissionChallenge;
+      observeChallengeAdmission: typeof observeChallengeAdmission;
       readAdmissionArchive: typeof readAdmissionArchive;
       readAdmissionLocks: typeof readAdmissionLocks;
       readRows: typeof readRows;
@@ -529,4 +530,94 @@ test('preserves a valid test publication and refuses a fresh challenge after its
   expect(afterRefused).toEqual(damaged);
   expectLocks(locks, starting.databaseInstanceId, []);
   await attachAdmission(info, { originalRows, published, admitted, afterAccepted, damaged, refused, afterRefused, locks });
+});
+
+const publicationLogCases = [
+  { name: 'admits a new challenge when the publication log contains ordinal 1 and next ordinal 2',
+    publish: true, alteration: undefined, ordinals: [1], nextOrdinal: 2, admissible: true },
+  { name: 'refuses a new challenge when the publication log loses ordinal 1 but still has next ordinal 2',
+    publish: true, alteration: 'delete-publication', ordinals: [], nextOrdinal: 2, admissible: false },
+  { name: 'refuses a new challenge when a row occupies the next ordinal in the publication log',
+    publish: true, alteration: 'publication-ordinal', ordinals: [2], nextOrdinal: 2, admissible: false },
+  { name: 'admits a new challenge when the publication log is empty and the D3 outbox is unpublished',
+    publish: false, alteration: undefined, ordinals: [], nextOrdinal: 1, admissible: true },
+] as const;
+
+for (const { name, publish, alteration, ordinals, nextOrdinal, admissible } of publicationLogCases) {
+  test(name, async ({ page, context }, info) => {
+    const originalId = 'd3-fix01-publication-original';
+    const freshId = 'd3-fix01-publication-candidate';
+    const original = await admissionFixture(page);
+    const initial = expectAdmitted(await original.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), originalId));
+    const settlement = await original.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), originalId);
+    await original.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), originalId);
+    expectOriginalArchive(settlement, await readOriginalArchive(original, settlement));
+    if (publish) await changeOriginalArchive(original, settlement, 'publish');
+    const originalPublication = await original.evaluate((fixture) => fixture.readRows());
+    if (publish) {
+      expect(originalPublication.handSettledPublications).toMatchObject([{
+        eventId: settlement.probe.eventId, publicationOrdinal: 1,
+      }]);
+    }
+    if (alteration) await changeOriginalArchive(original, settlement, alteration);
+
+    const fresh = await admissionFixture(await context.newPage());
+    const before = await fresh.evaluate((fixture) => fixture.readRows());
+    expect(before.meta).toMatchObject([{ databaseInstanceId: initial.databaseInstanceId, nextPublicationOrdinal: nextOrdinal }]);
+    expect(before.handSettledPublications).toMatchObject(ordinals.map((publicationOrdinal) => ({
+      eventId: settlement.probe.eventId, publicationOrdinal,
+    })));
+    expect(before.settlementOutbox).toEqual([settlement.probe.outbox]);
+
+    const observed = await fresh.evaluate((fixture, id) => fixture.observeChallengeAdmission(id), freshId);
+    const after = await fresh.evaluate((fixture) => fixture.readRows());
+    expect(after).toEqual(before);
+    expect(observed.transactions).toContainEqual({ mode: 'readonly', stores: [
+      'fundingTransactions', 'handSettledPublications', 'meta', 'settlementEvidence', 'settlementOutbox',
+    ] });
+    expect(observed.transactions.every(({ mode }) => mode === 'readonly')).toBe(true);
+    expect(observed.admitted).toBe(admissible);
+
+    if (admissible) {
+      expectAdmitted(observed.result);
+    } else {
+      expectAdmissionRefused(observed.result);
+      await expect.poll(() => fresh.evaluate((fixture) => fixture.readAdmissionLocks()))
+        .toEqual({ held: [], pending: [] });
+    }
+    const locks = await fresh.evaluate((fixture) => fixture.readAdmissionLocks());
+    expectLocks(locks, initial.databaseInstanceId, admissible ? [freshId] : []);
+    if (admissible) await fresh.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), freshId);
+    await info.attach('publication-log-integrity', { contentType: 'application/json', body: JSON.stringify({
+      browserVersion: page.context().browser()?.version(), initial, originalPublication, before, observed, after, locks,
+    }, null, 2) });
+  });
+}
+
+test('admits a new challenge when event IDs in the publication log sort in reverse ordinal order', async ({ page }, info) => {
+  const browser = await admissionFixture(page);
+  for (const challengeId of ['d3-fix01-publication-z', 'd3-fix01-publication-a']) {
+    expectAdmitted(await browser.evaluate((fixture, id) => fixture.startAdmissionChallenge(id), challengeId));
+    const settlement = await browser.evaluate((fixture, id) => fixture.settleAdmissionChallenge(id), challengeId);
+    await browser.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), challengeId);
+    await changeOriginalArchive(browser, settlement, 'publish');
+  }
+  const before = await browser.evaluate((fixture) => fixture.readRows());
+  expect(before.meta).toMatchObject([{ nextPublicationOrdinal: 3 }]);
+  expect(before.handSettledPublications).toMatchObject([
+    { challengeId: 'd3-fix01-publication-a', publicationOrdinal: 2 },
+    { challengeId: 'd3-fix01-publication-z', publicationOrdinal: 1 },
+  ]);
+
+  const freshId = 'd3-fix01-publication-reverse-order';
+  const observed = await browser.evaluate((fixture, id) => fixture.observeChallengeAdmission(id), freshId);
+  const admitted = expectAdmitted(observed.result);
+  const locks = await browser.evaluate((fixture) => fixture.readAdmissionLocks());
+  expectLocks(locks, admitted.databaseInstanceId, [freshId]);
+  const after = await browser.evaluate((fixture) => fixture.readRows());
+  expect(after).toEqual(before);
+  await browser.evaluate((fixture, id) => fixture.closeAdmissionChallenge(id), freshId);
+  await info.attach('publication-log-integrity', { contentType: 'application/json', body: JSON.stringify({
+    browserVersion: page.context().browser()?.version(), before, observed, after, locks,
+  }, null, 2) });
 });

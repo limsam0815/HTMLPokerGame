@@ -310,6 +310,15 @@ function permitsChallengeStart(
   outboxRows: readonly FundingSettlementProbe['outbox'][],
   publications: readonly StoredPublication[],
 ): boolean {
+  if (publications.length !== meta.nextPublicationOrdinal - 1) return false;
+  const publicationOrdinals = new Set<number>();
+  for (const { publicationOrdinal } of publications) {
+    // Unique ordinals in this range cover every sequence number, regardless of event ID order.
+    if (!Number.isSafeInteger(publicationOrdinal) || publicationOrdinal < 1 ||
+        publicationOrdinal >= meta.nextPublicationOrdinal || publicationOrdinals.has(publicationOrdinal)) return false;
+    publicationOrdinals.add(publicationOrdinal);
+  }
+
   const transactionsById = new Map(transactions.map((row) => [row.transactionId, row]));
   const outboxById = new Map(outboxRows.map((row) => [row.eventId, row]));
   const verifiedTransactions = new Set<string>();
@@ -351,9 +360,7 @@ function permitsChallengeStart(
       row.sessionKey === event.sessionKey && row.handId === event.handId && row.planId === event.planId &&
       row.committedLedgerVersion === event.committedLedgerVersion && row.committedRootRevision === event.committedRootRevision &&
       row.authorityReference === JSON.stringify(['s2-06d-hand-settled-authority-v1',
-        meta.databaseInstanceId, event.fundingTransactionId, event.eventId]) &&
-      Number.isSafeInteger(row.publicationOrdinal) && row.publicationOrdinal >= 1 &&
-      row.publicationOrdinal < meta.nextPublicationOrdinal;
+        meta.databaseInstanceId, event.fundingTransactionId, event.eventId]);
   });
 }
 

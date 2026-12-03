@@ -372,6 +372,24 @@ export async function startAdmissionChallenge(challengeId: string) {
   }
 }
 
+export async function observeChallengeAdmission(challengeId: string) {
+  const nativeTransaction = IDBDatabase.prototype.transaction;
+  const transactions: Array<{ mode: IDBTransactionMode; stores: string[] }> = [];
+  IDBDatabase.prototype.transaction = function (names, mode, options) {
+    const transaction = nativeTransaction.call(this, names, mode, options);
+    if (this.name === FUNDING_DATABASE_NAME) {
+      transactions.push({ mode: transaction.mode, stores: Array.from(transaction.objectStoreNames) });
+    }
+    return transaction;
+  };
+  try {
+    const result = await startAdmissionChallenge(challengeId);
+    return { result, transactions, admitted: admittedChallenges.has(challengeId) };
+  } finally {
+    IDBDatabase.prototype.transaction = nativeTransaction;
+  }
+}
+
 export async function settleAdmissionChallenge(challengeId: string) {
   const table = admittedChallenges.get(challengeId);
   if (!table) throw new Error(`Challenge ${challengeId} was not admitted in this tab.`);
@@ -435,7 +453,10 @@ export async function readAdmissionArchive(probe: FundingSettlementProbe) {
   }
 }
 
-export async function changeAdmissionArchive(change: 'transaction-identity' | 'publish' | 'publication-identity', probe: ObservedProbe) {
+export async function changeAdmissionArchive(
+  change: 'transaction-identity' | 'publish' | 'publication-identity' | 'delete-publication' | 'publication-ordinal',
+  probe: ObservedProbe,
+) {
   const db = await databaseConnection();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -447,20 +468,32 @@ export async function changeAdmissionArchive(change: 'transaction-identity' | 'p
         return;
       }
       const publications = transaction.objectStore('handSettledPublications');
-      if (change === 'publication-identity') {
+      if (change === 'delete-publication') {
+        publications.delete(probe.eventId);
+        return;
+      }
+      if (change === 'publication-identity' || change === 'publication-ordinal') {
         const row = publications.get(probe.eventId);
-        row.onsuccess = () => publications.put({ ...row.result, databaseInstanceId: 'damaged-database' });
+        row.onsuccess = () => {
+          const alteration = change === 'publication-identity'
+            ? { databaseInstanceId: 'damaged-database' }
+            : { publicationOrdinal: 2 };
+          publications.put({ ...row.result, ...alteration });
+        };
         return;
       }
       const { databaseInstanceId, outbox, evidence } = probe;
       const { fundingTransactionId, eventId, event } = outbox;
       const { committedLedgerVersion, committedRootRevision } = evidence.evidence.outboxItem.event;
       const authorityReference = JSON.stringify(['s2-06d-hand-settled-authority-v1', databaseInstanceId, fundingTransactionId, eventId]);
-      publications.add({ ...outbox, event, type: 'HandSettled', databaseInstanceId, committedLedgerVersion,
-        committedRootRevision, authorityReference, publicationOrdinal: 1 });
       const meta = transaction.objectStore('meta');
       const row = meta.get('database');
-      row.onsuccess = () => meta.put({ ...row.result, nextPublicationOrdinal: 2 });
+      row.onsuccess = () => {
+        const publicationOrdinal = row.result.nextPublicationOrdinal;
+        publications.add({ ...outbox, event, type: 'HandSettled', databaseInstanceId, committedLedgerVersion,
+          committedRootRevision, authorityReference, publicationOrdinal });
+        meta.put({ ...row.result, nextPublicationOrdinal: publicationOrdinal + 1 });
+      };
     });
   } finally {
     db.close();
