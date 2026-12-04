@@ -245,6 +245,7 @@ interface TrustedHandComposition {
   readonly factory: HandSessionFactory;
   readonly execution: ExecutionAuthority;
   registerSeatTarget(target: RegisteredSeatTarget): object;
+  unregisterOpeningTargets(openingKey: string): void;
   resolveActiveSeatPort(endpoint: object): BoundSeatPort | undefined;
 }
 
@@ -876,6 +877,8 @@ interface CapabilityBinding {
 interface ActiveBindingGroup {
   readonly kind: 'active';
   readonly openingKey: string;
+  readonly sessionKey: string;
+  readonly handId: string;
   readonly group: object;
   readonly signature: readonly (string | number | object)[];
   readonly owner: ReturnType<typeof createOwner>;
@@ -890,6 +893,24 @@ interface RevokedBindingGroup {
 }
 
 type RegistryRoot = readonly (ActiveBindingGroup | RevokedBindingGroup)[];
+
+interface OpeningHandoff {
+  readonly previousIdentity: { readonly challengeId: string; readonly sessionKey: string; readonly handId: string };
+  readonly previousRuntime: object;
+}
+
+interface OpeningSeed {
+  readonly grant: object;
+  readonly handId: string;
+  readonly seatMap: SeatMap;
+  readonly position: PositionSnapshot;
+  readonly committedFundingVersion: string;
+  readonly playersAfterBlinds: readonly BettingRoundPlayerInput[];
+  readonly sessionKey: string;
+  readonly hand: HandState;
+  readonly betting: BettingState;
+  readonly openingSignature: string;
+}
 
 class OpeningFailure extends Error {
   constructor(readonly code: OpenError) {
@@ -977,6 +998,9 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
   const capabilityBindings = new WeakMap<object, CapabilityBinding>();
   const readingGrants = new WeakSet<object>();
   const openingKeys = new Set<string>();
+  const openingSeeds = new Map<string, OpeningSeed>();
+  const openingSessionKeys = new Map<string, string>();
+  const openingRandomValues = new Map<string, { readonly maxExclusive: number; readonly value: number }[]>();
   const permits = new Map<string, Readonly<{ epoch: number; active?: PermitRecord }>>();
   let registrations: readonly TargetRegistration[] = Object.freeze([]);
 
@@ -1007,6 +1031,10 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
     const target = Object.freeze({ openingKey, seatId, playerId, kind, endpoint });
     registrations = Object.freeze([...registrations, Object.freeze({ grant, target })]);
     return grant;
+  }
+
+  function unregisterOpeningTargets(openingKey: string): void {
+    registrations = Object.freeze(registrations.filter(({ target }) => target.openingKey !== openingKey));
   }
 
   function resolveActiveSeatPort(endpoint: object): BoundSeatPort | undefined {
@@ -1134,21 +1162,57 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
 
   function prepareBindingGroup(
     base: RegistryRoot, facts: VerifiedOpeningFacts, targets: readonly TargetRegistration[],
-    signature: ActiveBindingGroup['signature'],
+    signature: ActiveBindingGroup['signature'], grant: object, handoff?: OpeningHandoff,
   ) {
-    for (const entry of base) {
-      if (entry.kind === 'active' && targets.some(({ target }) =>
-        entry.routes.some(({ endpoint }) => endpoint === target.endpoint))) {
-        throw new OpeningFailure('INVALID_SEAT_BINDING');
-      }
-    }
     const { openingKey, handId, seatMap, position } = facts;
-    const sessionKey = `hand-${++nextSessionSequence}`;
-    const { players, currentBetTo_u } = openingPlayers(facts, smallBlind_u, bigBlind_u);
-    const betting = createBettingRound({
-      handId, street: 'preflop', bigBlind_u, currentBetTo_u, ruleRevision, positionSnapshot: position, players,
-    });
-    const hand = prepareOpeningHand({ handId, seatMap, positionSnapshot: position, randomSource });
+    const previous = handoff && base.find((entry): entry is ActiveBindingGroup => entry.kind === 'active' &&
+      entry.sessionKey === handoff.previousIdentity.sessionKey && entry.handId === handoff.previousIdentity.handId);
+    const overlapping = base.filter((entry): entry is ActiveBindingGroup => entry.kind === 'active' &&
+      targets.some(({ target }) => entry.routes.some(({ endpoint }) => endpoint === target.endpoint)));
+    if (handoff ? !previous || overlapping.some((entry) => entry !== previous) : overlapping.length > 0) {
+      throw new OpeningFailure('INVALID_SEAT_BINDING');
+    }
+    const openingSignature = JSON.stringify([handId, seatMap.definition.version, position.assignments,
+      facts.committedFundingVersion, facts.playersAfterBlinds]);
+    let seed = openingSeeds.get(openingKey);
+    if (seed && (seed.grant !== grant || seed.handId !== handId || seed.seatMap !== seatMap ||
+        seed.position !== position || seed.openingSignature !== openingSignature)) {
+      throw new OpeningFailure('IDEMPOTENCY_CONFLICT');
+    }
+    if (!seed) {
+      let sessionKey = openingSessionKeys.get(openingKey);
+      if (!sessionKey) {
+        sessionKey = `hand-${++nextSessionSequence}`;
+        if (handoff) openingSessionKeys.set(openingKey, sessionKey);
+      }
+      const randomValues = openingRandomValues.get(openingKey) ?? [];
+      if (handoff) openingRandomValues.set(openingKey, randomValues);
+      let randomIndex = 0;
+      const openingRandomSource: RandomSource = Object.freeze({
+        nextInt(maxExclusive: number) {
+          const cached = randomValues[randomIndex];
+          if (cached) {
+            if (cached.maxExclusive !== maxExclusive) throw new OpeningFailure('IDEMPOTENCY_CONFLICT');
+            randomIndex += 1;
+            return cached.value;
+          }
+          const value = randomSource.nextInt(maxExclusive);
+          randomValues.push(Object.freeze({ maxExclusive, value }));
+          randomIndex += 1;
+          return value;
+        },
+      });
+      const { players, currentBetTo_u } = openingPlayers(facts, smallBlind_u, bigBlind_u);
+      const betting = createBettingRound({
+        handId, street: 'preflop', bigBlind_u, currentBetTo_u, ruleRevision, positionSnapshot: position, players,
+      });
+      const hand = prepareOpeningHand({ handId, seatMap, positionSnapshot: position,
+        randomSource: handoff ? openingRandomSource : randomSource });
+      seed = Object.freeze({ grant, handId, seatMap, position, committedFundingVersion: facts.committedFundingVersion,
+        playersAfterBlinds: facts.playersAfterBlinds, sessionKey, hand, betting, openingSignature });
+      if (handoff) openingSeeds.set(openingKey, seed);
+    }
+    const { sessionKey, hand, betting } = seed;
     const { root, receipt } = prepareRoot(undefined, sessionKey, hand, betting, authoritativeRoute(hand, betting),
       'Open', openingKey, [Object.freeze({ type: 'HoleCardsDealt', dealOrder: hand.dealOrder })]);
     const group = Object.freeze({});
@@ -1168,8 +1232,12 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
         receipt,
       }),
     });
-    const entry: ActiveBindingGroup = Object.freeze({ kind: 'active', openingKey, group, signature, owner, routes, result });
-    return Object.freeze({ entry, nextRoot: Object.freeze([...base, entry]), initialOwner: root });
+    const entry: ActiveBindingGroup = Object.freeze({ kind: 'active', openingKey, sessionKey, handId,
+      group, signature, owner, routes, result });
+    const nextBase = previous ? Object.freeze(base.map((existing) => existing === previous
+      ? Object.freeze({ kind: 'revoked' as const, openingKey: previous.openingKey, group: previous.group })
+      : existing)) : base;
+    return Object.freeze({ entry, nextRoot: Object.freeze([...nextBase, entry]), initialOwner: root });
   }
 
   function open<T extends object>(
@@ -1185,6 +1253,7 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
     try {
       const proof = bridge ? bridge.readOpening(grant, factoryScope) : funding.readCommittedBlinds(grant, factoryScope);
       if (!proof.ok) return openRejected('UNAUTHORIZED');
+      const handoff = bridge?.readOpeningHandoff(grant) as OpeningHandoff | undefined;
       const rawFacts = proof.value;
       const { factoryScope: provenFactory, challengeId: provenChallenge, openingKey,
         handId, seatMap, position, committedFundingVersion } = rawFacts;
@@ -1218,7 +1287,8 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
       const openingPermit = permits.get(openingPermitKey)?.active;
       const failure = permitFailure(openingPermit, permit);
       if (failure !== undefined || openingPermit === undefined) return openRejected(failure ?? 'MATCH_NOT_RUNNING');
-      const { entry, nextRoot: nextOwnerRoot, initialOwner } = prepareBindingGroup(base, facts, targets, signature);
+      const { entry, nextRoot: nextOwnerRoot, initialOwner } =
+        prepareBindingGroup(base, facts, targets, signature, grant, handoff);
       if (!bridge || !joint) {
         if (ownerCurrent !== base || registrations !== registrationSnapshot) return openRejected('OPEN_CONFLICT');
         const commitFailure = permitFailure(permits.get(openingPermitKey)?.active, permit, openingPermit.epoch);
@@ -1243,11 +1313,18 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
         const commitFailure = permitFailure(permits.get(openingPermitKey)?.active, permit, openingPermit.epoch);
         if (commitFailure !== undefined) return openRejected(commitFailure);
         if (coordinatorCell.current !== baseCoordinatorRoot) return openRejected('OPEN_CONFLICT');
-        const { cell: fundingCell, nextFundingRoot } = fundingPublication;
+        const { cell: fundingCell, baseFundingRoot, nextFundingRoot } = fundingPublication;
+        if (fundingCell.current !== baseFundingRoot) return openRejected('OPEN_CONFLICT');
+        const coordinatorRevision = 'revision' in nextCoordinatorRoot && typeof nextCoordinatorRoot.revision === 'number'
+          ? nextCoordinatorRoot.revision : undefined;
+        if (!bridge.commitOpening(fundingCandidate, coordinatorCell, coordinatorRevision)) return openRejected('OPEN_CONFLICT');
 
         fundingCell.current = nextFundingRoot;
         ownerCurrent = nextOwnerRoot;
         coordinatorCell.current = nextCoordinatorRoot;
+        openingSeeds.delete(openingKey);
+        openingSessionKeys.delete(openingKey);
+        openingRandomValues.delete(openingKey);
         return entry.result;
       } finally {
         bridge.discard(fundingCandidate);
@@ -1274,5 +1351,6 @@ export function createHandSessionFactory(options: HandSessionOptions): TrustedHa
   }
 
   const factory: HandSessionFactory = Object.freeze({ open, revoke });
-  return Object.freeze({ factoryScope, factory, execution, registerSeatTarget, resolveActiveSeatPort });
+  return Object.freeze({ factoryScope, factory, execution, registerSeatTarget, unregisterOpeningTargets,
+    resolveActiveSeatPort });
 }

@@ -4,8 +4,9 @@ import type { SeatMap } from '../seat-map';
 import { ChipLedger } from './ChipLedger';
 import { attestTerminalFundingWrite } from './SettlementExecutor';
 import type {
-  ActionRequest, ChallengePlayer, FundingCandidate, FundingConfiguration, FundingPermit, FundingReceipt,
-  FundingRequest, FundingScope, HandEscrow, HandFundingIdentity, LedgerRoot, OpenHandIdentity, OpenHandRequest,
+  ActionRequest, ChallengePlayer, ContinuationOpenHandRequest, FundingCandidate, FundingConfiguration, FundingPermit,
+  FundingReceipt, FundingRequest, FundingScope, HandBoundaryRef, HandEscrow, HandFundingIdentity, LedgerRoot,
+  OpenHandIdentity, OpenHandRequest,
   SettlementPlanReadPort, TerminalFundingEvidence, TerminalFundingPlan,
 } from './FundingTypes';
 
@@ -25,6 +26,21 @@ interface OpeningFacts {
   readonly position: PositionSnapshot;
   readonly playersAfterBlinds: readonly BettingRoundPlayerInput[];
   readonly committedFundingVersion: string;
+  readonly previousIdentity?: HandFundingIdentity;
+  readonly handBoundaryRef?: HandBoundaryRef;
+}
+
+interface OpeningPlan {
+  readonly openingKey: string;
+  readonly handId: string;
+  readonly seatMap: SeatMap;
+  readonly position: PositionSnapshot;
+  readonly grant: object;
+  readonly handBoundaryRef?: HandBoundaryRef;
+  readonly previousIdentity?: HandFundingIdentity;
+  readonly buyIns: readonly { readonly playerId: ChallengePlayer['playerId'];
+    readonly physicalSeatId: ChallengePlayer['physicalSeatId']; readonly amount_u: number }[];
+  readonly previousRuntime?: object;
 }
 
 interface Scope {
@@ -40,6 +56,7 @@ interface Prepared {
   readonly permit: FundingPermit;
   readonly ownerReceipt: OwnerReceipt;
   readonly identity: Parameters<ReturnType<typeof ChipLedger.createForJointCommit>['validateForJointCommit']>[3];
+  readonly openingPlan: OpeningPlan;
 }
 
 type OpenReceipt = FundingReceipt & { readonly identity: OpenHandIdentity; readonly escrow: HandEscrow };
@@ -155,9 +172,11 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
 }, persistence?: TerminalFundingPersistence) {
   if (bridges.has(adapter) || challengeIds.has(challengeId)) throw new Error('Duplicate funding challenge.');
   const { ledger, validateForJointCommit, bindSettlement } = ChipLedger.createForJointCommit(challengeId, adapter);
-  const { openingKey, handId, seatMap, position, configurationId, configurationVersion, ruleRevision, players } = configuration;
+  const { openingKey: initialOpeningKey, handId: initialHandId, seatMap, position: initialPosition,
+    configurationId, configurationVersion, ruleRevision, players } = configuration;
   const initialize = Object.freeze({ type: 'INITIALIZE' as const, challengeId });
-  const opening = Object.freeze({ type: 'OPEN_HAND' as const, challengeId, openingKey, handId });
+  const opening = Object.freeze({ type: 'OPEN_HAND' as const, challengeId,
+    openingKey: initialOpeningKey, handId: initialHandId });
   const initPermit = ledger.issuePermit(initialize, 'EXECUTE');
   try {
     const candidate = ledger.prepare(initPermit, {
@@ -171,8 +190,17 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
   const openingVerifier = ledger.issuePermit(opening, 'VERIFY');
   const candidates = new WeakMap<object, Prepared>();
   const ownerReceipts = new WeakMap<FundingReceipt, OwnerReceipt>();
-  const runtimePermits = new Set<FundingPermit>();
+  const continuationCoordinatorRevisions = new Map<OpeningPlan, number>();
+  const runtimePermits = new Map<FundingPermit, object>();
   const grant = Object.freeze({});
+  const initialPlan: OpeningPlan = Object.freeze({ openingKey: initialOpeningKey, handId: initialHandId,
+    seatMap, position: initialPosition, grant, buyIns: Object.freeze([]) });
+  const openingPlans = new WeakMap<object, OpeningPlan>([[grant, initialPlan]]);
+  const continuationPlans = new Map<string, OpeningPlan>();
+  let activePlan = initialPlan;
+  let pendingRuntime: object | undefined;
+  let pendingCoordinatorCell: object | undefined;
+  let pendingReadCoordinatorRevision: (() => number) | undefined;
   let factory: object | undefined;
   let readOwnerRevision: (() => OwnerRevision) | undefined;
   let activeRuntime: object | undefined;
@@ -309,9 +337,44 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
   const settlement = Object.freeze({ bindTerminalPlan });
 
   function readOpeningReceipt(): OpenReceipt | undefined {
-    const receipt = ledger.snapshot().receipts.find(({ identity }) =>
-      identity.type === 'OPEN_HAND' && identity.openingKey === openingKey && identity.handId === handId);
-    if (receipt?.escrow && ledger.verifyReceipt(openingVerifier, receipt)) return receipt as OpenReceipt;
+    return readOpeningReceiptFor(initialPlan);
+  }
+
+  function readOpeningReceiptFor(plan: OpeningPlan): OpenReceipt | undefined {
+    const identity = Object.freeze({ type: 'OPEN_HAND' as const, challengeId, openingKey: plan.openingKey,
+      handId: plan.handId });
+    const permit = plan === initialPlan ? openingVerifier : ledger.issuePermit(identity, 'VERIFY');
+    try {
+      const receipt = ledger.snapshot().receipts.find(({ identity: committed }) =>
+        committed.type === 'OPEN_HAND' && committed.openingKey === plan.openingKey && committed.handId === plan.handId);
+      if (receipt?.escrow && ledger.verifyReceipt(permit, receipt)) return receipt as OpenReceipt;
+    } finally {
+      if (plan !== initialPlan) ledger.retirePermit(permit);
+    }
+  }
+
+  function openingPlan(input: object): OpeningPlan | undefined {
+    return openingPlans.get(input);
+  }
+
+  function handoffForOpening(input: object) {
+    const plan = openingPlan(input);
+    if (!plan?.handBoundaryRef || !plan.previousIdentity || !plan.previousRuntime) return;
+    return Object.freeze({
+      openingKey: plan.openingKey,
+      handId: plan.handId,
+      previousIdentity: plan.previousIdentity,
+      handBoundaryRef: plan.handBoundaryRef,
+      previousRuntime: plan.previousRuntime,
+    });
+  }
+
+  function handoffForOpeningKey(key: string) {
+    const plan = Array.from(continuationPlans.values()).find((item) => item.openingKey === key);
+    if (!plan?.handBoundaryRef || !plan.previousIdentity || !plan.previousRuntime) return;
+    return Object.freeze({ openingKey: plan.openingKey, handId: plan.handId,
+      previousIdentity: plan.previousIdentity, handBoundaryRef: plan.handBoundaryRef,
+      previousRuntime: plan.previousRuntime });
   }
 
   function prepareGrant(smallBlind_u: number, bigBlind_u: number) {
@@ -324,17 +387,77 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
     return grant;
   }
 
-  function openingPlayers(root: LedgerRoot) {
+  function prepareContinuation(input: {
+    readonly handBoundaryRef: HandBoundaryRef;
+    readonly openingKey: string;
+    readonly handId: string;
+    readonly position: PositionSnapshot;
+  }) {
+    const { handBoundaryRef: boundary, openingKey, handId } = input;
+    if (locked || !persistence?.hasOwnership() || !activeRuntime || pendingRuntime || !blindAmounts ||
+        !openingKey.trim() || !handId.trim() ||
+        input.position.seatMapVersion !== seatMap.definition.version ||
+        input.position.assignments.length !== players.length ||
+        input.position.assignments.some(({ playerId }) => !players.some((player) => player.playerId === playerId))) {
+      throw new Error('Continuation funding is unavailable.');
+    }
+    const root = ledger.snapshot();
+    const prior = root.escrows[0];
+    const settlement = root.transactions.find(({ receipt }) => receipt.identity.type === 'SETTLE_HAND' &&
+      receipt.identity.challengeId === boundary.challengeId && receipt.identity.sessionKey === boundary.sessionKey &&
+      receipt.identity.handId === boundary.handId);
+    const event = root.pendingEvents.find(({ event }) => event.eventId === boundary.handSettledEventId &&
+      event.fundingTransactionId === boundary.fundingTransactionId);
+    if (root.escrows.length !== 1 || prior?.status !== 'SETTLED' || prior.challengeId !== boundary.challengeId ||
+        prior.sessionKey !== boundary.sessionKey || prior.handId !== boundary.handId ||
+        prior.ruleRevision !== boundary.ruleRevision || boundary.challengeId !== challengeId || !event ||
+        settlement?.transactionId !== boundary.fundingTransactionId ||
+        (settlement.receipt as FundingReceipt & { readonly handSettledEventId?: string }).handSettledEventId !==
+          boundary.handSettledEventId || boundary.authorityReference.trim() === '' ||
+        root.continuations.some(({ handBoundaryRef }) =>
+          handBoundaryRef.handSettledEventId === boundary.handSettledEventId)) {
+      throw new Error('Continuation settlement evidence is stale.');
+    }
+    const existing = continuationPlans.get(boundary.handSettledEventId);
+    if (existing) {
+      if (existing.openingKey !== openingKey || existing.handId !== handId ||
+          existing.position.buttonPlayerId !== input.position.buttonPlayerId ||
+          JSON.stringify(existing.handBoundaryRef) !== JSON.stringify(boundary)) {
+        throw new Error('Continuation request conflicts with its original payload.');
+      }
+      return Object.freeze({ openingKey: existing.openingKey, handId: existing.handId, grant: existing.grant });
+    }
+    const zeroAi = root.accounts.filter(({ playerKind, available_u }) => playerKind === 'ai' && available_u === 0);
+    if (zeroAi.some(({ initial_u }) => initial_u <= 0)) throw new Error('Continuation buy-in is invalid.');
+    const continuationGrant = Object.freeze({});
+    const plan: OpeningPlan = Object.freeze({
+      openingKey, handId, seatMap, position: input.position, grant: continuationGrant,
+      handBoundaryRef: Object.freeze({ ...boundary }),
+      previousIdentity: Object.freeze({ challengeId, sessionKey: boundary.sessionKey, handId: boundary.handId }),
+      buyIns: Object.freeze(zeroAi.map(({ playerId, physicalSeatId, initial_u }) =>
+        Object.freeze({ playerId, physicalSeatId, amount_u: initial_u }))),
+      previousRuntime: activeRuntime,
+    });
+    continuationPlans.set(boundary.handSettledEventId, plan);
+    openingPlans.set(continuationGrant, plan);
+    return Object.freeze({ openingKey, handId, grant: continuationGrant });
+  }
+
+  function openingPlayers(root: LedgerRoot, plan: OpeningPlan) {
     if (!blindAmounts) throw new Error('Opening grant has not been issued.');
     const [smallBlind, bigBlind] = blindAmounts;
     return root.accounts.map(({ playerId, physicalSeatId, available_u }) => {
-      const { isSmallBlind, isBigBlind } = position.positionForPlayer(playerId);
-      const paid = Math.min(available_u, isSmallBlind ? smallBlind : isBigBlind ? bigBlind : 0);
-      return { playerId, physicalSeatId, initial_u: available_u, paid, isSmallBlind, isBigBlind };
+      const buyIn = plan.buyIns.find((event) => event.playerId === playerId)?.amount_u ?? 0;
+      const initial_u = available_u + buyIn;
+      if (!Number.isSafeInteger(initial_u)) throw new Error('Continuation stack exceeds the supported range.');
+      const { isSmallBlind, isBigBlind } = plan.position.positionForPlayer(playerId);
+      const paid = Math.min(initial_u, isSmallBlind ? smallBlind : isBigBlind ? bigBlind : 0);
+      return { playerId, physicalSeatId, initial_u, paid, isSmallBlind, isBigBlind };
     });
   }
 
-  function prepare(runtime: object, request: FundingRequest, identity: Prepared['identity'], ownerReceipt: OwnerReceipt):
+  function prepare(runtime: object, request: FundingRequest, identity: Prepared['identity'], ownerReceipt: OwnerReceipt,
+    plan: OpeningPlan = activePlan):
     object | undefined {
     const permit = ledger.issuePermit(request.identity as FundingScope, 'EXECUTE');
     let token: object | undefined;
@@ -342,8 +465,8 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
       const candidate = ledger.prepare(permit, request);
       if (!candidate.ok) return;
       token = Object.freeze({});
-      candidates.set(token, { runtime, candidate: candidate.value, permit, identity, ownerReceipt });
-      runtimePermits.add(permit);
+      candidates.set(token, { runtime, candidate: candidate.value, permit, identity, ownerReceipt, openingPlan: plan });
+      runtimePermits.set(permit, runtime);
       return token;
     } finally {
       if (!token) ledger.retirePermit(permit);
@@ -351,12 +474,28 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
   }
 
   function matchesScope(scope: Scope): boolean {
-    return !locked && scope.factoryScope === factory && scope.runtime === activeRuntime &&
+    return !locked && scope.factoryScope === factory &&
+      (scope.runtime === activeRuntime || scope.runtime === pendingRuntime) &&
       !!scope.permit && Number.isSafeInteger(scope.executionEpoch) && scope.executionEpoch > 0;
   }
 
   function allowsAction(runtime: object, sessionKey: string): boolean {
-    return !locked && activeRuntime === runtime && admittedSession === sessionKey;
+    return !locked && activeRuntime === runtime && admittedSession === sessionKey &&
+      (!activePlan.previousIdentity || persistence?.hasOwnership() === true);
+  }
+
+  function readContinuationEvidence(openingKey: string, continuationHandId: string) {
+    const plan = Array.from(continuationPlans.values()).find((item) =>
+      item.openingKey === openingKey && item.handId === continuationHandId);
+    if (!plan?.handBoundaryRef) return;
+    const fundingReceipt = readOpeningReceiptFor(plan);
+    const ownerReceipt = fundingReceipt && ownerReceipts.get(fundingReceipt);
+    const revision = continuationCoordinatorRevisions.get(plan);
+    if (!fundingReceipt || !ownerReceipt || revision === undefined) return;
+    return Object.freeze({ fundingReceipt, ownerReceipt, handBoundaryRef: plan.handBoundaryRef,
+      openingKey, handId: continuationHandId, coordinatorReceipt: Object.freeze({
+        openingKey, handId: continuationHandId, sessionKey: fundingReceipt.escrow.sessionKey, revision,
+      }) });
   }
 
   const bridge = Object.freeze({
@@ -367,48 +506,78 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
       return true;
     },
     registerRuntime(factoryScope: object, runtime: object, key: string, cell: object, readRevision: () => number): boolean {
-      if (locked || !factory || factoryScope !== factory || key !== openingKey ||
-          (activeRuntime && activeRuntime !== runtime) || readOpeningReceipt()) return false;
-      activeRuntime = runtime;
-      activeCoordinatorCell = cell;
-      readCoordinatorRevision = readRevision;
+      if (locked || !factory || factoryScope !== factory || typeof readRevision !== 'function') return false;
+      if (!activeRuntime) {
+        if (key !== initialPlan.openingKey || readOpeningReceipt()) return false;
+        activeRuntime = runtime;
+        activeCoordinatorCell = cell;
+        readCoordinatorRevision = readRevision;
+        activePlan = initialPlan;
+        return true;
+      }
+      const next = Array.from(continuationPlans.values()).find((plan) => plan.openingKey === key);
+      if (!next || next.previousRuntime !== activeRuntime || pendingRuntime) return false;
+      pendingRuntime = runtime;
+      pendingCoordinatorCell = cell;
+      pendingReadCoordinatorRevision = readRevision;
       return true;
     },
     retireRuntime(runtime: object): void {
+      if (pendingRuntime === runtime) {
+        pendingRuntime = undefined;
+        pendingCoordinatorCell = undefined;
+        pendingReadCoordinatorRevision = undefined;
+      }
+      for (const [permit, owner] of runtimePermits) {
+        if (owner !== runtime) continue;
+        ledger.retirePermit(permit);
+        runtimePermits.delete(permit);
+      }
       if (activeRuntime !== runtime) return;
       activeRuntime = undefined;
       activeCoordinatorCell = undefined;
       admittedSession = undefined;
-      for (const permit of runtimePermits) ledger.retirePermit(permit);
-      runtimePermits.clear();
     },
     allowsAction,
     readOpening(input: object, factoryScope: object):
       { readonly ok: true; readonly value: OpeningFacts } | { readonly ok: false; readonly code: 'INVALID_FUNDING_STATE' } {
-      if (locked || input !== grant || factoryScope !== factory || !activeRuntime || !blindAmounts || readOpeningReceipt()) {
+      const plan = openingPlan(input);
+      const expectedRuntime = plan?.previousIdentity ? pendingRuntime : activeRuntime;
+      if (locked || !plan || factoryScope !== factory || !expectedRuntime || !blindAmounts ||
+          (plan === initialPlan ? !!readOpeningReceipt() : !!readOpeningReceiptFor(plan))) {
         return { ok: false, code: 'INVALID_FUNDING_STATE' };
       }
       const root = ledger.snapshot();
-      const playersAfterBlinds: readonly BettingRoundPlayerInput[] = Object.freeze(openingPlayers(root).map(
+      const playersAfterBlinds: readonly BettingRoundPlayerInput[] = Object.freeze(openingPlayers(root, plan).map(
         ({ playerId, initial_u, paid }) => Object.freeze({
           playerId, streetContribution_u: paid, handContribution_u: paid, remainingStack_u: initial_u - paid,
           status: initial_u === paid ? 'all-in' : 'active',
         }),
       ));
       return { ok: true, value: Object.freeze({
-        challengeId, factoryScope, openingKey, handId, seatMap, position, playersAfterBlinds,
+        challengeId, factoryScope, openingKey: plan.openingKey, handId: plan.handId, seatMap: plan.seatMap,
+        position: plan.position, playersAfterBlinds,
+        ...(plan.previousIdentity ? { previousIdentity: plan.previousIdentity } : {}),
+        ...(plan.handBoundaryRef ? { handBoundaryRef: plan.handBoundaryRef } : {}),
         committedFundingVersion: String(root.ledgerVersion + 1),
       }) };
     },
+    readOpeningHandoff(input: object) {
+      return openingPlan(input) ? handoffForOpening(input) : undefined;
+    },
+    readOpeningHandoffByKey: handoffForOpeningKey,
+    readContinuationEvidence,
     prepareOpening(input: Scope & {
       grant: object; facts: OpeningFacts; version: Version; betting: BettingState; ownerReceipt: OwnerReceipt;
     }) {
       const { grant: inputGrant, facts, version, betting, runtime } = input;
-      if (!matchesScope(input) || inputGrant !== grant || !blindAmounts ||
-          facts.openingKey !== openingKey || facts.handId !== handId || version.handId !== handId ||
-          version.ruleRevision !== ruleRevision || version.seatMapVersion !== seatMap.definition.version) return;
+      const plan = openingPlan(inputGrant);
+      if (!matchesScope(input) || !plan || !blindAmounts ||
+          facts.openingKey !== plan.openingKey || facts.handId !== plan.handId || version.handId !== plan.handId ||
+          version.ruleRevision !== ruleRevision || version.seatMapVersion !== plan.seatMap.definition.version ||
+          (plan.previousIdentity ? runtime !== pendingRuntime : runtime !== activeRuntime)) return;
       const root = ledger.snapshot();
-      const calculated = openingPlayers(root);
+      const calculated = openingPlayers(root, plan);
       if (facts.committedFundingVersion !== String(root.ledgerVersion + 1) ||
           betting.players.length !== calculated.length || calculated.some(({ playerId, paid, initial_u }) => {
             const player = betting.players.find((row) => row.playerId === playerId);
@@ -416,19 +585,24 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
               player.streetContribution_u !== paid || player.handContribution_u !== paid;
           })) return;
       const { sessionKey } = version;
-      const to = Object.freeze({ kind: 'ESCROW' as const, sessionKey, handId });
+      const to = Object.freeze({ kind: 'ESCROW' as const, sessionKey, handId: plan.handId });
       const blinds = calculated.filter(({ isSmallBlind, isBigBlind }) => isSmallBlind || isBigBlind)
         .map(({ playerId, physicalSeatId, paid, isSmallBlind }) => ({
           blind: isSmallBlind ? 'SB' as const : 'BB' as const, playerId, physicalSeatId, amount_u: paid,
           from: { kind: 'PLAYER' as const, playerId }, to,
         }));
-      const request: OpenHandRequest = {
-        identity: opening, ...versions(root), sessionKey, ruleRevision, seatMapVersion: version.seatMapVersion,
-        buttonSeatId: position.buttonSeatId,
+      const identity = Object.freeze({ type: 'OPEN_HAND' as const, challengeId, openingKey: plan.openingKey,
+        handId: plan.handId });
+      const common = {
+        identity, ...versions(root), sessionKey, ruleRevision, seatMapVersion: version.seatMapVersion,
+        buttonSeatId: plan.position.buttonSeatId,
         players: calculated.map(({ playerId, physicalSeatId, initial_u }) => ({ playerId, physicalSeatId, initial_u })),
         blinds,
       };
-      return prepare(runtime, request, Object.freeze({ ...opening, sessionKey }), input.ownerReceipt);
+      const request: FundingRequest = plan.handBoundaryRef
+        ? { ...common, handBoundaryRef: plan.handBoundaryRef, buyIns: plan.buyIns }
+        : common;
+      return prepare(runtime, request, Object.freeze({ ...identity, sessionKey }), input.ownerReceipt, plan);
     },
     prepareAction(input: Scope & {
       check: { sessionKey: string; handId: string; actorId: string; actionId: string; paid_u: number;
@@ -441,13 +615,13 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
     }) {
       const { runtime, executionEpoch, check, actionType, targetTo_u, from, to } = input;
       const { sessionKey, actorId, actionId, paid_u, bettingBase, bettingNext } = check;
-      if (!matchesScope(input) || !allowsAction(runtime, sessionKey) || check.handId !== handId ||
-          from.sessionKey !== sessionKey || to.sessionKey !== sessionKey || from.handId !== handId ||
-          to.handId !== handId || from.ruleRevision !== ruleRevision || to.ruleRevision !== ruleRevision ||
+      if (!matchesScope(input) || !allowsAction(runtime, sessionKey) || check.handId !== activePlan.handId ||
+          from.sessionKey !== sessionKey || to.sessionKey !== sessionKey || from.handId !== activePlan.handId ||
+          to.handId !== activePlan.handId || from.ruleRevision !== ruleRevision || to.ruleRevision !== ruleRevision ||
           from.seatMapVersion !== seatMap.definition.version || to.seatMapVersion !== from.seatMapVersion ||
           from.bettingRevision !== bettingBase.revision || to.bettingRevision !== bettingNext.revision) return;
       const root = ledger.snapshot();
-      const escrow = root.escrows.find((hand) => hand.sessionKey === sessionKey && hand.handId === handId);
+      const escrow = root.escrows.find((hand) => hand.sessionKey === sessionKey && hand.handId === activePlan.handId);
       const actor = root.accounts.find(({ playerId }) => playerId === actorId);
       if (!escrow || !actor || bettingBase.players.length !== root.accounts.length ||
           bettingNext.players.length !== root.accounts.length || root.accounts.some(({ playerId, available_u }) => {
@@ -461,7 +635,7 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
               after.streetContribution_u !== before.streetContribution_u + paid ||
               after.handContribution_u !== before.handContribution_u + paid;
           })) return;
-      const identity = Object.freeze({ type: 'ACTION' as const, challengeId, sessionKey, handId,
+      const identity = Object.freeze({ type: 'ACTION' as const, challengeId, sessionKey, handId: activePlan.handId,
         generation: executionEpoch, playerId: actorId, actionId, physicalSeatId: actor.physicalSeatId });
       return prepare(runtime, {
         identity, ...versions(root), action: actionType, targetTo_u, paid_u, ruleRevision,
@@ -471,12 +645,40 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
     },
     validate(token: object, coordinatorCell: object) {
       const record = candidates.get(token);
-      if (locked || !record || record.runtime !== activeRuntime || coordinatorCell !== activeCoordinatorCell ||
+      const expectedCell = record?.runtime === pendingRuntime ? pendingCoordinatorCell : activeCoordinatorCell;
+      if (locked || !record || (record.runtime !== activeRuntime && record.runtime !== pendingRuntime) ||
+          coordinatorCell !== expectedCell ||
           (record.identity.type === 'ACTION' && !allowsAction(record.runtime, record.identity.sessionKey))) return;
       const result = validateForJointCommit(adapter, record.permit, record.candidate, record.identity);
       if (!result.ok) return;
       ownerReceipts.set(result.value.receipt, record.ownerReceipt);
       return result.value;
+    },
+    commitOpening(token: object, coordinatorCell: object, coordinatorRevision?: number): boolean {
+      const record = candidates.get(token);
+      if (locked || !record || record.identity.type !== 'OPEN_HAND') return false;
+      if (record.openingPlan.previousIdentity) {
+        if (!persistence?.hasOwnership() || coordinatorRevision === undefined ||
+            record.runtime !== pendingRuntime || coordinatorCell !== pendingCoordinatorCell ||
+            record.openingPlan.previousRuntime !== activeRuntime) return false;
+        continuationCoordinatorRevisions.set(record.openingPlan, coordinatorRevision);
+        for (const [permit, owner] of runtimePermits) {
+          if (owner !== activeRuntime) continue;
+          ledger.retirePermit(permit);
+          runtimePermits.delete(permit);
+        }
+        activeRuntime = record.runtime;
+        activeCoordinatorCell = coordinatorCell;
+        readCoordinatorRevision = pendingReadCoordinatorRevision;
+        pendingRuntime = undefined;
+        pendingCoordinatorCell = undefined;
+        pendingReadCoordinatorRevision = undefined;
+      } else if (record.runtime !== activeRuntime || coordinatorCell !== activeCoordinatorCell) {
+        return false;
+      }
+      activePlan = record.openingPlan;
+      admittedSession = undefined;
+      return true;
     },
     discard(token: object): void {
       const record = candidates.get(token);
@@ -490,17 +692,29 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
   bridges.set(adapter, bridge);
   challengeIds.add(challengeId);
   return Object.freeze({
-    bridge, prepareGrant, readOpeningReceipt, settlement,
+    bridge, prepareGrant, prepareContinuation, readOpeningReceipt, readOpeningHandoffByKey: handoffForOpeningKey,
+    readOpeningReceiptFor: (openingKey: string, handId: string) => {
+      const plan = Array.from(continuationPlans.values()).find((item) =>
+        item.openingKey === openingKey && item.handId === handId);
+      return plan && readOpeningReceiptFor(plan);
+    }, readOpeningHandoff: handoffForOpening, settlement,
     readOpeningEvidence() {
       const fundingReceipt = readOpeningReceipt();
       const ownerReceipt = fundingReceipt && ownerReceipts.get(fundingReceipt);
       return fundingReceipt && ownerReceipt && Object.freeze({ fundingReceipt, ownerReceipt });
     },
+    readContinuationEvidence,
+    readCommittedContinuation(openingKey: string, sessionKey: string) {
+      const plan = Array.from(continuationPlans.values()).find((item) => item.openingKey === openingKey);
+      const evidence = plan && readContinuationEvidence(openingKey, plan.handId);
+      return evidence?.fundingReceipt.escrow.sessionKey === sessionKey ? evidence : undefined;
+    },
     readFunding: () => ledger.snapshot(),
     readOwnerRevision: () => readOwnerRevision?.(),
     readCoordinatorRevision: () => readCoordinatorRevision?.(),
     admit(sessionKey: string): boolean {
-      if (!activeRuntime || locked || readOpeningReceipt()?.escrow.sessionKey !== sessionKey) return false;
+      if (!activeRuntime || locked || (activePlan.previousIdentity && !persistence?.hasOwnership()) ||
+          readOpeningReceiptFor(activePlan)?.escrow.sessionKey !== sessionKey) return false;
       admittedSession = sessionKey;
       return true;
     },

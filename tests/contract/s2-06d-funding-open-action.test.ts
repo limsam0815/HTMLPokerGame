@@ -436,6 +436,21 @@ function logPublications(label: string, before: ReturnType<typeof readPublicatio
   } }));
 }
 
+it('D2-04 HAND-04 keeps the live betting street open while one AI is all-in', () => {
+  const table = realFixture({ players: 3, stacks: { 'ai-1': 1 } });
+  const opened = successful(table.facade.requestOpenHand());
+  const before = readPublications(table);
+  expect(before.funding.accounts.find(({ playerId }) => playerId === 'ai-1')?.available_u).toBe(0);
+  expect(table.facade.readStatus()).toMatchObject({ phase: 'WAITING' });
+  expect(table.facade.requestContinue(opened.identity)).toEqual({ ok: false, code: 'PREVIOUS_HAND_NOT_SETTLED' });
+  expect(readPublications(table)).toEqual(before);
+  expect(table.readFunding()).toBe(before.funding);
+  expect(table.readFunding().continuations).toEqual([]);
+  expect(submit(table, { actionType: 'call' }).ok).toBe(true);
+  expect(table.readFunding().ledgerVersion).toBe(before.funding.ledgerVersion + 1);
+  expect(table.facade.readStatus()).toMatchObject({ phase: 'WAITING' });
+});
+
 describe('S2-06D D2 real opening, action and C admission', () => {
   it('creates one funding authority per challenge and hands public consumers a frozen facade', () => {
     const table = realFixture();

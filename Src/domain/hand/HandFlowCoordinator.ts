@@ -35,6 +35,19 @@ interface EndpointIdentity {
   readonly endpoint: object;
 }
 
+interface EndpointReservationRecord {
+  readonly challengeId: string;
+  readonly openingKey: string;
+  sessionKey?: string;
+  handId?: string;
+}
+
+interface EndpointReservation {
+  isCurrent(): boolean;
+  commit(sessionKey: string, handId: string): void;
+  release(): void;
+}
+
 type WorkerListener = (event: MessageEvent<unknown>) => void;
 
 export type HandFlowEndpointSpec = EndpointIdentity & (
@@ -374,18 +387,37 @@ function decisionOptions(envelope: DecisionEnvelope): DecisionActionOptions {
 export function createHandFlowRuntimeHost(): HandFlowRuntimeHost {
   const challenges = new Map<string, ChallengeRuntime>();
   const initializing = new Set<string>();
-  const occupiedEndpoints = new WeakMap<object, object>();
+  const occupiedEndpoints = new WeakMap<object, EndpointReservationRecord>();
 
-  function reserveEndpoints(specs: readonly HandFlowEndpointSpec[]): (() => void) | undefined {
+  function reserveEndpoints(
+    specs: readonly HandFlowEndpointSpec[], challengeId: string, openingKey: string,
+    handoff?: { readonly previousIdentity: { readonly sessionKey: string; readonly handId: string } },
+  ): EndpointReservation | undefined {
     const endpoints = specs.map(({ endpoint }) => endpoint);
-    if (endpoints.some((endpoint) => occupiedEndpoints.has(endpoint))) return undefined;
-    const reservation = {};
-    for (const endpoint of endpoints) occupiedEndpoints.set(endpoint, reservation);
-    return () => {
+    const previous = endpoints.map((endpoint) => occupiedEndpoints.get(endpoint));
+    const existing = previous[0];
+    if (handoff) {
+      if (!existing || previous.some((record) => record !== existing) || existing.challengeId !== challengeId ||
+          existing.sessionKey !== handoff.previousIdentity.sessionKey || existing.handId !== handoff.previousIdentity.handId) {
+        return undefined;
+      }
+    } else if (previous.some((record) => record !== undefined)) {
+      return undefined;
+    }
+    const reservation: EndpointReservationRecord = { challengeId, openingKey };
+    return Object.freeze({
+      isCurrent: () => previous.every((record, index) => occupiedEndpoints.get(endpoints[index]) === record),
+      commit(sessionKey: string, handId: string) {
+        reservation.sessionKey = sessionKey;
+        reservation.handId = handId;
+        for (const endpoint of endpoints) occupiedEndpoints.set(endpoint, reservation);
+      },
+      release() {
       for (const endpoint of endpoints) {
         if (occupiedEndpoints.get(endpoint) === reservation) occupiedEndpoints.delete(endpoint);
       }
-    };
+      },
+    });
   }
 
   return Object.freeze({
@@ -398,6 +430,8 @@ export function createHandFlowRuntimeHost(): HandFlowRuntimeHost {
         throw new TypeError('Explicit blind amounts are required.');
       }
       assertEndpointCoverage(seatMap, endpoints);
+      const bridge = getFundingCommitBridge(funding);
+      const handoff = bridge?.readOpeningHandoffByKey(openingKey);
       let runtime = challenges.get(challengeId);
       if (runtime) {
         const { config } = runtime;
@@ -419,9 +453,23 @@ export function createHandFlowRuntimeHost(): HandFlowRuntimeHost {
       if (runtime.openingKeys.has(openingKey)) throw new TypeError('Duplicate opening key for this challenge.');
       runtime.openingKeys.add(openingKey);
       try {
-        return createHandFlowCoordinator(options, runtime.composition, () => reserveEndpoints(endpoints));
+        const coordinator = createHandFlowCoordinator(options, runtime.composition, (openingHandoff) =>
+          reserveEndpoints(endpoints, challengeId, openingKey, openingHandoff));
+        return Object.freeze({
+          ...coordinator,
+          revoke() {
+            const revoked = coordinator.revoke();
+            const committed = handoff && bridge?.readContinuationEvidence(openingKey, handoff.handId);
+            if (revoked && handoff && !committed) {
+              runtime?.openingKeys.delete(openingKey);
+              runtime?.composition.unregisterOpeningTargets(openingKey);
+            }
+            return revoked;
+          },
+        });
       } catch (error) {
         runtime.openingKeys.delete(openingKey);
+        if (handoff) runtime.composition.unregisterOpeningTargets(openingKey);
         throw error;
       }
     },
@@ -431,7 +479,8 @@ export function createHandFlowRuntimeHost(): HandFlowRuntimeHost {
 function createHandFlowCoordinator(
   options: HandFlowCoordinatorOptions,
   composition: HandFactory,
-  reserveEndpoints: () => (() => void) | undefined,
+  reserveEndpoints: (handoff?: { readonly previousIdentity: { readonly sessionKey: string; readonly handId: string } }) =>
+    EndpointReservation | undefined,
 ): HandFlowCoordinator {
   const { endpoints: specs, openingKey } = options;
   const endpointRecords: readonly EndpointRecord[] = Object.freeze(specs.map((spec) => {
@@ -649,8 +698,9 @@ function createHandFlowCoordinator(
     const permit = composition.execution.current(openingScope)?.permit;
     if (base.activeBinding) return composition.factory.open(grant, bindings, permit);
     if (!permit) return { ok: false as const, code: 'MATCH_NOT_RUNNING' };
-    const release = reserveEndpoints();
-    if (!release) return { ok: false as const, code: 'ENDPOINT_IN_USE' };
+    const handoff = funding?.readOpeningHandoff(grant);
+    const reservation = reserveEndpoints(handoff);
+    if (!reservation) return { ok: false as const, code: 'ENDPOINT_IN_USE' };
     const detachListeners: (() => void)[] = [];
     const dispose = () => {
       for (const detach of detachListeners.splice(0).reverse()) {
@@ -660,10 +710,11 @@ function createHandFlowCoordinator(
           reportFailure('endpoint', 'WORKER_DETACH_FAILED');
         }
       }
-      release();
+      reservation.release();
     };
     const prepare = (facade: OpenFacade, snapshot: FlowSnapshot) => {
-      if (coordinatorCell.current !== base || (funding && composition.execution.current(openingScope)?.permit !== permit)) {
+      if (coordinatorCell.current !== base || !reservation.isCurrent() ||
+          (funding && composition.execution.current(openingScope)?.permit !== permit)) {
         return undefined;
       }
       const opened: OpenedHand = Object.freeze({
@@ -694,6 +745,7 @@ function createHandFlowCoordinator(
         if (!prepared) return { ok: false as const, code: 'OPEN_CONFLICT' };
         coordinatorCell.current = prepared.next;
       }
+      if (result.ok) reservation.commit(result.facade.receipt.version.sessionKey, result.facade.receipt.version.handId);
       return result;
     } finally {
       if (coordinatorCell.current.activeBinding?.dispose !== dispose) dispose();

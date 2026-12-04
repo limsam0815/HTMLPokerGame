@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ChipLedger } from '../../Src/domain/funding/ChipLedger';
 import {
   handSettledEventId, isFundingAmount, toDisplayPoints,
-  type ActionRequest, type FundingResult, type InitializeRequest, type OpenHandRequest,
+  type ActionRequest, type ContinuationOpenHandRequest, type FundingResult, type InitializeRequest, type OpenHandRequest,
 } from '../../Src/domain/funding/FundingTypes';
 import { createPositionSnapshot } from '../../Src/domain/positions';
 import { SeatMap } from '../../Src/domain/seat-map';
@@ -119,6 +119,33 @@ function noChange(ledger: ChipLedger, check: () => void) {
   expect(after.ledgerVersion).toBe(before.ledgerVersion);
   expect(after.rootRevision).toBe(before.rootRevision);
 }
+
+it('D2-04 rejects an unpublished continuation and duplicate Buy-in identities without changing H1', () => {
+  const { ledger, open } = opened([25, 2]);
+  const previous = { challengeId: open.identity.challengeId, sessionKey: open.sessionKey, handId: open.identity.handId };
+  const identity = { ...open.identity, openingKey: 'open-2', handId: 'hand-2' };
+  const sessionKey = 'session-2';
+  const { playerId, physicalSeatId } = open.blinds.find(({ blind }) => blind === 'BB')!;
+  const buyIn = { playerId, physicalSeatId, amount_u: 2 };
+  const request: ContinuationOpenHandRequest = {
+    ...open, ...versions(ledger), identity, sessionKey,
+    handBoundaryRef: { ...previous, handSettledEventId: handSettledEventId(previous),
+      fundingTransactionId: 'proposed-settlement', authorityReference: 'proposed-publication', ruleRevision: RULE_REVISION },
+    buyIns: [buyIn],
+    blinds: open.blinds.map((blind) => ({ ...blind, to: { ...blind.to, sessionKey, handId: identity.handId } })),
+  };
+  const permit = ledger.issuePermit(identity, 'EXECUTE');
+  try {
+    noChange(ledger, () => {
+      expect(ledger.prepare(permit, request)).toEqual({ ok: false, code: 'STALE_SOURCE' });
+      expect(ledger.prepare(permit, { ...request, buyIns: [buyIn, { ...buyIn, amount_u: 3 }] }))
+        .toEqual({ ok: false, code: 'INVALID_REQUEST' });
+      expect(ledger.snapshot().continuations).toEqual([]);
+    });
+  } finally {
+    ledger.retirePermit(permit);
+  }
+});
 
 describe('D1-01 authoritative balances and ownership', () => {
   it.each([2, 3, 4, 5, 6, 7, 8, 9])('reconstructs a %i-player challenge from actual transfers', (count) => {

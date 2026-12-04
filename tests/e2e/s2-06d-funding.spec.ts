@@ -1,6 +1,9 @@
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import type * as FundingBrowser from './fixtures/s2-06d-funding-browser';
-import type { refuseUntrustedEvidence, runScenario, mutateDatabase, readRows, verifyProbe } from './fixtures/s2-06d-funding-browser';
+import type {
+  refuseUntrustedEvidence, runScenario, mutateDatabase, readRows,
+  startContinuationScenario, verifyProbe,
+} from './fixtures/s2-06d-funding-browser';
 import type {
   changeAdmissionArchive, closeAdmissionChallenge, observeChallengeAdmission, readAdmissionArchive, readAdmissionLocks,
   settleAdmissionChallenge, startAdmissionChallenge,
@@ -1011,3 +1014,328 @@ test('D4 Worker drives original approved 170u money through production compositi
   }
   await attachPublication(info, page, { started, workers });
 });
+
+async function continuationScenario(page: Page, info: TestInfo, id: string, failure: Parameters<typeof startContinuationScenario>[1],
+  dedicatedWorker = false, scenarioOptions: Parameters<typeof startContinuationScenario>[3] = {}) {
+  await openOrigin(page);
+  const result = await page.evaluate(async ({ id, failure, dedicatedWorker, scenarioOptions }) => {
+    // The fixture runs at the same origin as the native Edge IndexedDB database.
+    const fixture: { startContinuationScenario: typeof startContinuationScenario } =
+      // @ts-expect-error TypeScript does not resolve Vite's root-relative module URLs.
+      await import('/tests/e2e/fixtures/s2-06d-funding-browser.ts');
+    return fixture.startContinuationScenario(id, failure, dedicatedWorker, scenarioOptions);
+  }, { id, failure, dedicatedWorker, scenarioOptions });
+  await info.attach('d2-04-continuation-native-edge', {
+    contentType: 'application/json', body: JSON.stringify(result, null, 2),
+  });
+  console.log('D2-04 native Edge continuation ' + JSON.stringify({ id, failure, browser: result.browser,
+    hand: result.hand, consumedRandomValues: result.consumedRandomValues, first: result.first,
+    afterFirst: { ledgerVersion: result.afterFirst.ledgerVersion,
+      rootRevision: result.afterFirst.rootRevision, unchanged: result.afterFirst.unchanged,
+      cPhase: result.afterFirst.cStatus?.phase }, retry: result.retry,
+    h1FinalAccounts: result.before.accounts.map(({ playerId, available_u, totalInjected_u }) =>
+      ({ playerId, available_u, totalInjected_u })),
+    h1Cards: { board: result.before.publicHand?.communityCards,
+      revealed: result.before.publicHand?.revealedHoleCards, own: result.before.ownHand?.ownHoleCards,
+      payouts: result.before.terminalEntries },
+    accepted: result.accepted, replay: result.replay,
+    evidence: { endpointsReused: result.evidence.continuationEndpointsReused,
+      eventId: result.evidence.registration?.handBoundaryRef.handSettledEventId,
+      openingKey: result.evidence.registration?.openingKey,
+      openingTransactionId: result.evidence.registration?.openingTransactionId,
+      buyIns: result.evidence.registration?.buyIns.map(({ aiId, amount_u, eventId }) => ({ aiId, amount_u, eventId })),
+      ownerVersion: result.evidence.opening?.ownerReceipt.version,
+      listenerCounts: result.evidence.endpointListenerCounts },
+    h2Status: result.h2Status, h2: result.h2 && { version: result.h2.version, next: result.h2.next },
+    root: { ledgerVersion: result.funding.ledgerVersion, rootRevision: result.funding.rootRevision,
+      totalInjected_u: result.funding.totalInjected_u, accounts: result.funding.accounts,
+      escrow: result.funding.escrows[0] && { sessionKey: result.funding.escrows[0].sessionKey,
+        handId: result.funding.escrows[0].handId, held_u: result.funding.escrows[0].held_u,
+        status: result.funding.escrows[0].status }, continuationCount: result.funding.continuations.length,
+      continuationEntries: result.funding.entries.flatMap((entry) => entry.type === 'BUY_IN' ||
+        (entry.type === 'BLIND' && entry.handId === result.h2?.version.handId)
+        ? [{ type: entry.type, aiId: entry.type === 'BUY_IN' ? entry.playerId : undefined,
+          blind: entry.type === 'BLIND' ? entry.blind : undefined,
+          playerId: entry.playerId, amount_u: entry.amount_u, eventId: entry.type === 'BUY_IN' ? entry.eventId : undefined }]
+        : []) },
+    workerWire: result.workerWire.map(({ direction, playerId, message }) => ({ direction, playerId,
+      requestId: (message as { requestId?: string }).requestId,
+      selection: (message as { selection?: { actionType?: string } }).selection?.actionType })),
+    staleReplySent: result.staleReplySent }));
+  expect(result.browser).toMatchObject({ secure: true, webLocks: true });
+  if (result.first.ok && result.h2?.next === 'AwaitAction') expect(result.h2ActionRequestAvailable).toBe(true);
+  return result;
+}
+
+test('BUYIN-01 to BUYIN-04 commit multi-AI buy-in, unique H2, and both blinds after published H1', async ({ page }, info) => {
+  const result = await continuationScenario(page, info, 'd2-04-buyin-success', 'none', false, {
+    stacks: [100, 1, 2, 2], aiInitialStacks_u: { 'ai-1': 1, 'ai-2': 2, 'ai-3': 2 },
+  });
+  const registration = result.evidence.registration!;
+  const openingEvidence = result.evidence.opening!;
+  expect(result.h2Status).toMatchObject({ phase: 'WAITING' });
+  expect(result.evidence.continuationEndpointsReused).toBe(true);
+  expect(registration).toMatchObject({
+    handBoundaryRef: { handSettledEventId: openingEvidence.handBoundaryRef?.handSettledEventId },
+    openingKey: result.h2 && expect.any(String),
+  });
+  expect(registration.buyIns.length).toBeGreaterThanOrEqual(1);
+  expect(openingEvidence.fundingReceipt).toMatchObject({
+    identity: { type: 'OPEN_HAND', handId: result.h2?.version.handId },
+    escrow: { status: 'OPEN', sessionKey: result.h2?.version.sessionKey, handId: result.h2?.version.handId },
+  });
+  expect(openingEvidence.fundingReceipt.buyIns!.length).toBe(registration.buyIns.length);
+  expect(openingEvidence.ownerReceipt.version).toMatchObject({
+    sessionKey: result.h2?.version.sessionKey, handId: result.h2?.version.handId,
+  });
+  expect(result.funding.entries.flatMap((entry) => entry.type === 'BLIND' && entry.handId === result.h2?.version.handId
+    ? [[entry.blind, entry.playerId, entry.amount_u]] : [])).toEqual([
+    ['SB', 'ai-1', 1], ['BB', 'ai-2', 2],
+  ]);
+  expect(result.funding.continuations).toHaveLength(1);
+  expect(result.replays).toEqual([result.accepted, result.accepted]);
+  expect(result.stale).toEqual(Array.from({ length: 3 }, () => ({ ok: false, code: 'STALE_PREVIOUS_HAND' })));
+  expect(result.bypass?.ok).toBe(false);
+  expect(result.ledgerReplay).toMatchObject({
+    original: true, unchanged: true, alternate: { ok: false },
+    variants: [{ ok: false, code: 'TRANSACTION_CONFLICT' }, { ok: false }, { ok: false }, { ok: false },
+      { ok: false, code: 'TRANSACTION_CONFLICT' }],
+  });
+  expect(result.ledgerReplay?.oldHandPermit).toBeUndefined();
+  expect(result.funding.totalInjected_u).toBe(result.before.accounts.reduce((sum, account) => sum + account.totalInjected_u, 0) +
+    registration.buyIns.reduce((sum, item) => sum + item.amount_u, 0));
+  expect(registration.buyIns).toMatchObject([
+    { aiId: 'ai-1', amount_u: 1, openingTransactionId: registration.openingTransactionId },
+    { aiId: 'ai-3', amount_u: 2, openingTransactionId: registration.openingTransactionId },
+  ]);
+  expect(result.funding.accounts.filter(({ playerKind }) => playerKind === 'ai')).toMatchObject([
+    { playerId: 'ai-1', available_u: 0, totalInjected_u: 2, buyInCount: 1 },
+    { playerId: 'ai-2', available_u: 3, totalInjected_u: 2, buyInCount: 0 },
+    { playerId: 'ai-3', available_u: 2, totalInjected_u: 4, buyInCount: 1 },
+  ]);
+  expect(result.funding.accounts.find(({ playerId }) => playerId === 'human')).toMatchObject({
+    available_u: 100, totalInjected_u: 100, buyInCount: 0,
+  });
+  expect(result.replaySameIdentity).toBe(true);
+  expect(result.replayRootsUnchanged).toBe(true);
+});
+
+test('BUYIN-01 uses the 200u configuration for both depleted opponents', async ({ page }, info) => {
+  const result = await continuationScenario(page, info, 'd2-04-buyin-200u', 'none', false, {
+    stacks: [202, 200, 200, 200], h1RaiseTo_u: 200, h2Action: 'none',
+  });
+  expect(result.evidence.registration?.buyIns.map(({ aiId, amount_u }) => ({ aiId, amount_u }))).toEqual([
+    { aiId: 'ai-1', amount_u: 200 }, { aiId: 'ai-3', amount_u: 200 },
+  ]);
+  expect(result.funding.totalInjected_u).toBe(1202);
+  expect(result.funding.escrows[0]?.held_u).toBe(3);
+});
+
+test('HAND-05 and BUYIN-02 to BUYIN-03 prioritize elimination and completed target hands before AI Buy-in', async ({ page }, info) => {
+  const eliminated = await continuationScenario(page, info, 'd2-04-player-eliminated', 'none', false, {
+    stacks: [1, 2, 2, 2], targetHands: 1,
+    cards: ['2c', 'As', '3c', '7s', '4c', 'Ah', '5c', '8s', '2d', '6h', '9d', 'Jh', '3d', 'Qd', '4d', 'Ks'],
+  });
+  expect(eliminated.before.publicHand!.revealedHoleCards.find(({ playerId }) => playerId === 'ai-1')?.cards.map(({ id }) => id))
+    .toEqual(['14:spades', '14:hearts']);
+  expect(eliminated.before.publicHand!.communityCards.map(({ id }) => id)).toEqual([
+    '6:hearts', '9:diamonds', '11:hearts', '12:diamonds', '13:spades',
+  ]);
+  expect(eliminated.before.accounts.find(({ playerId }) => playerId === 'human')?.available_u).toBe(0);
+  expect(eliminated.before.accounts.some(({ playerKind, available_u }) => playerKind === 'ai' && available_u === 0)).toBe(true);
+  expect(eliminated.settledStatus).toMatchObject({ matchOutcome: 'PLAYER_ELIMINATED' });
+  expect(eliminated.first).toMatchObject({ ok: false, code: 'PLAYER_ELIMINATED' });
+  expect(eliminated.afterFirst).toMatchObject({ unchanged: true,
+    cStatus: { phase: 'SETTLED', matchOutcome: 'PLAYER_ELIMINATED' } });
+  expect(eliminated.funding.continuations).toHaveLength(0);
+  expect(eliminated.funding.ledgerVersion).toBe(eliminated.before.ledgerVersion);
+
+  const survived = await continuationScenario(page, info, 'd2-04-player-survived', 'none', false, { targetHands: 1 });
+  expect(survived.before.accounts.find(({ playerId }) => playerId === 'human')?.available_u).toBeGreaterThan(0);
+  expect(survived.before.accounts.some(({ playerKind, available_u }) => playerKind === 'ai' && available_u === 0)).toBe(true);
+  expect(survived.settledStatus).toMatchObject({ matchOutcome: 'PLAYER_SURVIVED' });
+  expect(survived.first).toMatchObject({ ok: false, code: 'PLAYER_SURVIVED' });
+  expect(survived.afterFirst).toMatchObject({ unchanged: true,
+    cStatus: { phase: 'SETTLED', matchOutcome: 'PLAYER_SURVIVED' } });
+  expect(survived.funding.continuations).toHaveLength(0);
+  expect(survived.funding.ledgerVersion).toBe(survived.before.ledgerVersion);
+  await info.attach('d2-04-outcome-priority', { contentType: 'application/json',
+    body: JSON.stringify({ eliminated: { first: eliminated.first, before: eliminated.before,
+      after: eliminated.afterFirst, funding: eliminated.funding },
+    survived: { first: survived.first, before: survived.before, after: survived.afterFirst,
+      funding: survived.funding } }, null, 2) });
+});
+
+test('HAND-01 and U08 wait for publication after a temporary all-in zero balance', async ({ page }, info) => {
+  const result = await continuationScenario(page, info, 'd2-04-all-in-wins', 'none', false, {
+    stacks: [1, 2], targetHands: 2, pausePublication: true, pauseConfirmation: true,
+    cards: ['2c', 'As', '3c', 'Ah', '2s', '4d', '5d', '7h', '3s', '9s', '6h', 'Jc'],
+  });
+  expect(result.beforeReady).toMatchObject({ humanAvailable_u: 0, unchanged: true, attempt: { ok: false } });
+  expect(result.beforeReady.status?.matchOutcome).toBeUndefined();
+  expect(result.beforePublication).toMatchObject({ status: { phase: 'READY' },
+    unchanged: true, attempt: { ok: false, code: 'PREVIOUS_HAND_NOT_SETTLED' },
+    archive: { handSettledPublications: [], settlementOutbox: [expect.any(Object)] } });
+  expect(result.beforePublication?.status?.matchOutcome).toBeUndefined();
+  expect(result.beforeConfirmation).toMatchObject({ status: { phase: 'READY' },
+    attempt: { ok: false, code: 'PREVIOUS_HAND_NOT_SETTLED' }, unchanged: true,
+    archive: { handSettledPublications: [expect.any(Object)] } });
+  expect(result.beforeConfirmation?.verifications).toContainEqual({ kind: 'publication', valid: false });
+  expect(result.verifications).toContainEqual({ kind: 'publication', valid: true });
+  expect(result.settledStatus).toMatchObject({ phase: 'SETTLED', matchOutcome: 'MATCH_CONTINUES' });
+  expect(balances(result.beforeRoots.funding)).toEqual({ 'ai-1': 1, human: 2 });
+  expect(result.first.ok).toBe(true);
+  expect(result.evidence.registration?.buyIns).toEqual([]);
+  expect(result.h2Status?.phase).toBe('READY');
+  expect(result.h3).toEqual({ ok: false, code: 'PREVIOUS_HAND_NOT_SETTLED' });
+  expect(result.funding.entries.filter((entry) => entry.type === 'BLIND' && entry.handId === result.h2?.version.handId))
+    .toMatchObject([{ blind: 'SB', playerId: 'ai-1', amount_u: 1 }, { blind: 'BB', playerId: 'human', amount_u: 2 }]);
+});
+
+for (const missing of ['permit', 'lock'] as const) {
+  test(`U08 denies H2 after the H1 ${missing} is revoked`, async ({ page }, info) => {
+    const result = await continuationScenario(page, info, `d2-04-missing-${missing}`, 'none', false,
+      { denyContinuation: missing });
+    expect(result.settledStatus).toMatchObject({ phase: 'SETTLED', matchOutcome: 'MATCH_CONTINUES' });
+    expect(result.initialPermit).toBeDefined();
+    expect(result.failurePermit).toBeUndefined();
+    expect(result.first).toEqual({ ok: false, code: missing === 'permit' ? 'CONTINUATION_NOT_ALLOWED' : 'FUNDING_ADMISSION_FAILED' });
+    expect(result.afterFirst.unchanged).toBe(true);
+    expect(result.funding.continuations).toHaveLength(0);
+    expect(result.archiveRows).toEqual(result.archiveBeforeContinuation);
+    expect(result.locks.held).toHaveLength(1);
+    expect(result.finalLocks.held).toHaveLength(missing === 'lock' ? 0 : 1);
+  });
+}
+
+for (const failure of ['B1', 'B2', 'D', 'JOINT'] as const) {
+  test(`HAND retry after ${failure} candidate failure preserves H1 and commits only one H2`, async ({ page }, info) => {
+    const result = await continuationScenario(page, info, `d2-04-retry-${failure}`, failure, failure === 'JOINT');
+    expect(result.first).toMatchObject({ ok: false });
+    expect(result.afterFirst).toMatchObject({ unchanged: true, cStatus: { phase: 'SETTLED' } });
+    expect(result.rootsAfterFirst.owner).toEqual(result.beforeRoots.owner);
+    expect(result.rootsAfterFirst.coordinator).toBe(result.beforeRoots.coordinator);
+    expect(result.rootsAfterFirst.wireCount).toBe(result.beforeRoots.wireCount);
+    expect(result.failurePermit).toBe(result.initialPermit);
+    expect(result.initialPermit).toBeDefined();
+    for (const listener of Object.values(result.rootsAfterFirst.listeners)) expect(listener.active).toBe(1);
+    if (failure === 'JOINT') expect(result.reentry).toEqual({ ok: false, code: 'OPENING_IN_PROGRESS' });
+    expect(result.retry).toMatchObject({ ok: true });
+    expect(result.afterRetry.unchanged).toBe(false);
+    if (failure === 'B1') expect(result.consumedRandomValues).toBe(102);
+    expect(result.funding.continuations).toHaveLength(1);
+    expect(result.evidence.registration!.buyIns.length).toBeGreaterThanOrEqual(1);
+    expect(result.replaySameIdentity).toBe(true);
+  });
+}
+
+for (const fault of ['C_ACCEPT', 'UNKNOWN', 'LOST_OPEN_RESULT'] as const) {
+test(`U06 freezes a committed H2 after ${fault} and retains all three roots`, async ({ page }, info) => {
+  const result = await continuationScenario(page, info, `d2-04-post-commit-${fault}`, fault, true);
+  expect(result.first).toMatchObject({ ok: false, code: 'FUNDING_ADMISSION_FAILED' });
+  expect(result.afterFirst).toMatchObject({ unchanged: false, cStatus: { phase: 'FROZEN' } });
+  expect(result.retry).toBeUndefined();
+  expect(result.funding.continuations).toHaveLength(1);
+  expect(result.evidence.opening!.fundingReceipt.escrow).toMatchObject({
+    status: 'OPEN', handId: result.h2Status?.identity.handId,
+  });
+  expect(result.evidence.opening!.ownerReceipt.version.handId).toBe(result.h2Status?.identity.handId);
+  expect(result.originalKeys).toEqual({ verified: result.evidence.opening });
+  expect(result.originalKeys?.verified?.coordinatorReceipt).toMatchObject({
+    handId: result.h2Status?.identity.handId, sessionKey: result.h2Status?.identity.sessionKey, revision: expect.any(Number),
+  });
+  expect(result.frozenReads).toEqual({
+    events: { ok: false, code: 'SESSION_CLOSED' }, action: { ok: false, code: 'CONTINUATION_FROZEN' },
+  });
+  expect(result.workerWire.filter(({ direction, message }) => direction === 'request' &&
+    (message as { requestId: string }).requestId.startsWith(`${result.h2Status?.identity.sessionKey}:`))).toEqual([]);
+  expect(result.replay).toMatchObject({ ok: false, code: 'FUNDING_ADMISSION_FAILED' });
+  expect(result.bypass?.ok).toBe(false);
+});
+}
+
+test('U07 and U09 reject an old Edge Worker reply and discard H2 at actual page refresh', async ({ page }, info) => {
+  const result = await continuationScenario(page, info, 'd2-04-edge-worker-refresh', 'none', true);
+  expect(result.browser.dedicatedWorker).toBe(true);
+  expect(result.evidence.continuationEndpointsReused).toBe(true);
+  expect(result.workerWire.some(({ direction, playerId }) => direction === 'request' && playerId === 'ai-3')).toBe(true);
+  expect(result.staleReplySent).toBe(true);
+  const requestId = ({ message }: typeof result.workerWire[number]) => (message as { requestId?: string }).requestId;
+  const h2Session = result.h2!.version.sessionKey;
+  const firstH2Dispatch = result.workerWire.findIndex((item) => item.direction === 'request' &&
+    requestId(item)?.startsWith(`${h2Session}:`));
+  expect(firstH2Dispatch).toBeGreaterThan(0);
+  expect(result.continuationDispatches.find(({ sessionKey }) => sessionKey === h2Session)).toMatchObject({
+    phase: 'WAITING', ownerRootId: expect.any(Number), coordinatorRevision: expect.any(Number),
+    ledgerVersion: expect.any(Number),
+  });
+  const h2Wire = result.workerWire.slice(firstH2Dispatch);
+  const oldReplies = h2Wire.filter((item) => item.direction === 'reply' &&
+    requestId(item)?.startsWith(`${result.hand.sessionKey}:`));
+  expect(oldReplies).not.toHaveLength(0);
+  const h2Actions = result.afterH2Action.receipts.filter(({ identity }) =>
+    identity.type === 'ACTION' && identity.sessionKey === h2Session);
+  const h2Decisions = h2Wire.filter((item) => item.direction === 'request');
+  for (const decision of h2Decisions) {
+    const actionId = JSON.stringify([h2Session, 'seat', decision.playerId, requestId(decision)]);
+    expect(h2Actions.filter(({ identity }) => identity.type === 'ACTION' && identity.actionId === actionId))
+      .toHaveLength(1);
+  }
+  for (const reply of oldReplies) {
+    const actionId = JSON.stringify([h2Session, 'seat', reply.playerId, requestId(reply)]);
+    expect(h2Actions.some(({ identity }) => identity.type === 'ACTION' && identity.actionId === actionId)).toBe(false);
+  }
+  expect(result.h2Status?.phase).toBe('READY');
+  const workers = page.workers().map((worker) => worker.url());
+  expect(workers).toHaveLength(3);
+  expect(workers.every((url) => url.endsWith('/tests/e2e/fixtures/hand-flow-test-worker.ts'))).toBe(true);
+  expect(result.locks.held).toHaveLength(1);
+  expect(result.funding.escrows[0]).toMatchObject({ handId: result.h2?.version.handId, status: 'OPEN' });
+  await page.reload();
+  const rows = await page.evaluate(async () => {
+    // @ts-expect-error TypeScript does not resolve Vite's root-relative module URLs.
+    const fixture: { readRows: typeof readRows } = await import('/tests/e2e/fixtures/s2-06d-funding-browser.ts');
+    return fixture.readRows();
+  });
+  expect(rows.fundingTransactions.some(({ kind, handId }) => kind === 'OPEN_HAND' && handId === result.h2?.version.handId))
+    .toBe(false);
+  expect(rows.handSettledPublications).toHaveLength(1);
+  expect(rows).toEqual(result.archiveBeforeContinuation);
+  const reload = await page.evaluate(async () => {
+    const fixture: Pick<typeof FundingBrowser, 'observeChallengeAdmission' | 'readAdmissionLocks' | 'readRows'> =
+      // @ts-expect-error TypeScript does not resolve Vite's root-relative module URLs.
+      await import('/tests/e2e/fixtures/s2-06d-funding-browser.ts');
+    return { locks: await fixture.readAdmissionLocks(),
+      admission: await fixture.observeChallengeAdmission('d2-04-edge-worker-refresh'), rows: await fixture.readRows() };
+  });
+  expect(reload.locks.held).toHaveLength(0);
+  expect(reload.admission).toMatchObject({ admitted: false, result: { ok: false, code: 'FUNDING_OWNERSHIP_UNAVAILABLE' } });
+  expect(reload.admission.transactions.every(({ mode }) => mode === 'readonly')).toBe(true);
+  expect(reload.rows).toEqual(rows);
+  expect(page.workers()).toHaveLength(0);
+  await info.attach('d2-04-edge-refresh-archive', { contentType: 'application/json',
+    body: JSON.stringify({ before: result.archiveBeforeContinuation, workers, after: reload }, null, 2) });
+});
+
+for (const action of ['call', 'fold', 'none'] as const) {
+  test(`U09 discards H2 after a same-page ${action}`, async ({ page }, info) => {
+    const result = await continuationScenario(page, info, `d2-04-refresh-${action}`, 'none', false, { h2Action: action });
+    expect(result.h2ActionRequestAvailable).toBe(true);
+    const last = result.afterH2Action.receipts.at(-1);
+    if (action === 'none') {
+      expect(last?.identity).toMatchObject({ type: 'OPEN_HAND', handId: result.h2?.version.handId });
+    } else {
+      expect(last?.identity).toMatchObject({ type: 'ACTION', sessionKey: result.h2?.version.sessionKey, playerId: 'human' });
+      if (action === 'fold') expect(last?.zeroAmountRecord).toMatchObject({ action: 'fold', amount_u: 0 });
+      else expect(last?.entryIds).toHaveLength(1);
+    }
+    await page.reload();
+    const rows = await page.evaluate(async () => {
+      // @ts-expect-error TypeScript does not resolve Vite's root-relative module URLs.
+      const fixture: Pick<typeof FundingBrowser, 'readRows'> = await import('/tests/e2e/fixtures/s2-06d-funding-browser.ts');
+      return fixture.readRows();
+    });
+    expect(rows).toEqual(result.archiveBeforeContinuation);
+    await info.attach('d2-04-edge-refresh-archive', { contentType: 'application/json', body: JSON.stringify(rows, null, 2) });
+  });
+}

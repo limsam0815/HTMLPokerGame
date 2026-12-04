@@ -7,7 +7,8 @@ import {
 import type { FundingPublicationRecord } from '../../../Src/app/hand-settled-publication';
 import { createStandardCards } from '../../../Src/domain/cards';
 import { getFundingCommitBridge } from '../../../Src/domain/funding/FundingCommitBridge';
-import type { TerminalFundingEvidence } from '../../../Src/domain/funding/FundingTypes';
+import { ChipLedger } from '../../../Src/domain/funding/ChipLedger';
+import type { ContinuationOpenHandRequest, TerminalFundingEvidence } from '../../../Src/domain/funding/FundingTypes';
 import { createPositionSnapshot } from '../../../Src/domain/positions';
 import { SeatMap } from '../../../Src/domain/seat-map';
 
@@ -21,7 +22,20 @@ type Endpoint = Parameters<Host['createCoordinator']>[0]['endpoints'][number];
 type Selection = Parameters<Coordinator['submitHuman']>[2];
 type Fault = 'none' | 'abort' | 'constraint' | 'revoke-before-write' | 'revoke-after-write' | 'drop-complete';
 type PublicationFault = 'none' | 'before-write' | 'abort' | 'drop-complete' | 'drop-notify';
-type Vector = '170' | 'fold' | 'check' | 'four' | 'odd';
+type Vector = '170' | 'fold' | 'check' | 'four' | 'odd' | 'continuation';
+interface ContinuationFixtureOptions {
+  readonly stacks?: readonly number[];
+  readonly cards?: readonly string[];
+  readonly aiInitialStacks_u?: Readonly<Record<string, number>>;
+  readonly targetHands?: number;
+  readonly dedicatedWorker?: boolean;
+  readonly failAt?: 'B1' | 'B2' | 'D' | 'JOINT' | 'C_ACCEPT' | 'UNKNOWN' | 'LOST_OPEN_RESULT' | 'none';
+  readonly pausePublication?: boolean;
+  readonly pauseConfirmation?: boolean;
+  readonly denyContinuation?: 'permit' | 'lock';
+  readonly h1RaiseTo_u?: number;
+  readonly h2Action?: 'call' | 'fold' | 'none';
+}
 type OutboxRecord = FundingSettlementProbe['outbox'];
 type EvidenceRecord = Omit<FundingSettlementProbe['evidence'], 'evidence'> & { readonly evidence: TerminalFundingEvidence };
 type ObservedProbe = Omit<FundingSettlementProbe, 'evidence'> & { readonly evidence: EvidenceRecord };
@@ -61,9 +75,11 @@ function randomFor(faces: readonly string[]) {
 }
 
 async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, assembly?: string[],
-  publication?: { fault: PublicationFault; dedicatedWorker: boolean }) {
-  const players = vector === '170' ? 3 : vector === 'four' ? 4 : vector === 'odd' ? 5 : 2;
-  const stacks = vector === '170' ? [100, 60, 20] : vector === 'four' ? [800, 80, 200, 500] :
+  publication?: { fault: PublicationFault; dedicatedWorker: boolean }, continuation?: ContinuationFixtureOptions) {
+  const players = continuation?.stacks?.length ?? (vector === 'continuation' ? 4 :
+    vector === '170' ? 3 : vector === 'four' ? 4 : vector === 'odd' ? 5 : 2);
+  const stacks = continuation?.stacks ? [...continuation.stacks] : vector === 'continuation' ? [100, 2, 2, 2] :
+    vector === '170' ? [100, 60, 20] : vector === 'four' ? [800, 80, 200, 500] :
     vector === 'odd' ? [7, 7, 7, 3, 3] : [100, 100];
   const seatMap = SeatMap.create(Array.from({ length: players }, (_, i) => i === 0
     ? { playerId: 'human', kind: 'human' }
@@ -71,7 +87,7 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
   const button = vector === 'odd' ? 'ai-2' : 'human';
   const position = createPositionSnapshot(seatMap, button);
   const startingStacks = Object.fromEntries(stacks.map((stack, i) => [i === 0 ? 'human' : `ai-${i}`, stack]));
-  const deck = vector === '170' ? fixedDeal
+  const deck = vector === 'continuation' && continuation?.cards ? continuation.cards : vector === '170' ? fixedDeal
     : vector === 'check' ? ['2d', '3d', '4d', '5d', '2h', 'Tc', 'Jc', 'Qc', '3h', 'Kc', '4h', 'Ac']
       : vector === 'four'
         ? ['Qh', 'Ah', 'Kh', 'Jh', 'Qd', 'Ad', 'Kd', 'Jd', '2d', 'Ac', 'Ks', 'Qc', '3d', '9s', '4d', '8s']
@@ -86,6 +102,30 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
   const verifications: { kind: 'funding' | 'publication'; valid: boolean }[] = [];
   const failures: unknown[] = [];
   const pauseRequests: unknown[] = [];
+  let failListenerAfter: number | undefined;
+  let failRandomAfter: number | undefined;
+  let consumedRandomValues = 0;
+  let failCAdmission = false;
+  let failRootRead = false;
+  let pauseConfirmation = continuation?.pauseConfirmation;
+  let onJointValidation: (() => void) | undefined;
+  const endpointListenerCounts = new Map<string, { active: number; total: number }>();
+  let continuationEndpointsReused = true;
+  const continuationDispatches: { requestId: string; phase?: string; sessionKey?: string;
+    ownerRootId?: number; coordinatorRevision?: number; ledgerVersion: number }[] = [];
+  const challengeHost = createHandFlowRuntimeHost();
+  const baseRandom = randomFor(deck);
+  const challengeRandom = { nextInt(maxExclusive: number) {
+    if (failRandomAfter !== undefined) {
+      if (failRandomAfter === 0) {
+        failRandomAfter = undefined;
+        throw new Error('D2-04 injected B1 candidate failure.');
+      }
+      failRandomAfter -= 1;
+    }
+    consumedRandomValues += 1;
+    return baseRandom.nextInt(maxExclusive);
+  } };
   let coordinator: Coordinator | undefined;
   let planPort: PlanPort | undefined;
   let receiptPort: ReceiptPort | undefined;
@@ -97,7 +137,7 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
     if (kind === 'human') return { seatId, playerId, kind, endpoint: Object.freeze({}), postHumanDecision(request) {
       requests.set(playerId, request.requestId);
     } };
-    const worker = publication?.dedicatedWorker
+    const worker = (publication?.dedicatedWorker || continuation?.dedicatedWorker)
       ? new Worker('/tests/e2e/fixtures/hand-flow-test-worker.ts', { type: 'module' })
       : undefined;
     if (worker) {
@@ -106,6 +146,8 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
     }
     const channel = worker ?? new EventTarget();
     channels.set(playerId, channel);
+    const attachedListeners = new Set<object>();
+    endpointListenerCounts.set(playerId, { active: 0, total: 0 });
     return {
       seatId, playerId, kind, endpoint: channel,
       postMessage(message) {
@@ -113,21 +155,62 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
           throw new Error('The AI decision request lacks its original ID.');
         }
         if (worker) {
+          if (continuation) {
+            const status = funding.facade.readStatus();
+            continuationDispatches.push({ requestId: message.requestId, phase: status?.phase,
+              sessionKey: status?.identity.sessionKey, ownerRootId: funding.readOwnerRevision()?.rootId,
+              coordinatorRevision: funding.readCoordinatorRevision(), ledgerVersion: funding.readFunding().ledgerVersion });
+          }
           wire.push({ direction: 'request', playerId, message });
           worker.postMessage(message);
         } else {
           requests.set(playerId, message.requestId);
         }
       },
-      addMessageListener(listener) { channel.addEventListener('message', listener as EventListener); },
-      removeMessageListener(listener) { channel.removeEventListener('message', listener as EventListener); },
+      addMessageListener(listener) {
+        if (failListenerAfter !== undefined) {
+          if (failListenerAfter === 0) {
+            failListenerAfter = undefined;
+            throw new Error('D2-04 injected B2 listener candidate failure.');
+          }
+          failListenerAfter -= 1;
+        }
+        channel.addEventListener('message', listener as EventListener);
+        attachedListeners.add(listener);
+        const counts = endpointListenerCounts.get(playerId)!;
+        counts.active = attachedListeners.size;
+        counts.total += 1;
+      },
+      removeMessageListener(listener) {
+        channel.removeEventListener('message', listener as EventListener);
+        attachedListeners.delete(listener);
+        endpointListenerCounts.get(playerId)!.active = attachedListeners.size;
+      },
     };
   });
+  const createJointLedger = ChipLedger.createForJointCommit;
+  if (continuation?.failAt === 'JOINT') {
+    ChipLedger.createForJointCommit = function (id, adapter) {
+      const authority = createJointLedger.call(this, id, adapter);
+      return { ...authority, validateForJointCommit(...args) {
+        const result = authority.validateForJointCommit(...args);
+        const identity = args[3];
+        if (result.ok && identity.type === 'OPEN_HAND' && identity.openingKey !== `${challengeId}:opening`) {
+          onJointValidation?.();
+        }
+        return result;
+      } };
+    };
+  }
   const funding = await createPersistentChallengeFunding({
     host: { createCoordinator(options: Parameters<Host['createCoordinator']>[0]) {
       assembly?.push('createCoordinator');
       adapter = options.funding;
-      coordinator = createHandFlowRuntimeHost().createCoordinator({
+      if (options.openingKey !== `${challengeId}:opening` && !options.endpoints.every((candidate) =>
+          endpoints.find(({ playerId }) => playerId === candidate.playerId)?.endpoint === candidate.endpoint)) {
+        continuationEndpointsReused = false;
+      }
+      const created = challengeHost.createCoordinator({
         ...options,
         onFailure(failure) { failures.push(failure); options.onFailure?.(failure); },
         requestPause(request) {
@@ -135,6 +218,29 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
           options.requestPause?.(request);
         },
       });
+      const isContinuation = options.openingKey !== `${challengeId}:opening`;
+      coordinator = failCAdmission || (isContinuation &&
+        (continuation?.failAt === 'UNKNOWN' || continuation?.failAt === 'LOST_OPEN_RESULT')) ? {
+        ...created,
+        ...(failCAdmission ? {
+          lifecycle: { ...created.lifecycle, beginHand() { throw new Error('D2-04 injected C admission failure.'); } },
+        } : {}),
+        getStatus() {
+          if (failRootRead) {
+            failRootRead = false;
+            throw new Error('D2-04 injected uncertainty during H2 B2 root verification.');
+          }
+          return created.getStatus();
+        },
+        open(grant) {
+          const result = created.open(grant);
+          if (result.ok && continuation?.failAt === 'LOST_OPEN_RESULT') {
+            throw new Error('D2-04 injected lost H2 opening result after the three roots committed.');
+          }
+          return result;
+        },
+      } : created;
+      failCAdmission = false;
       return coordinator;
     } },
     createLifecycle(host: Host) {
@@ -148,12 +254,12 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
           ...settlement,
           verifyFunding(receipt) {
             const valid = settlement!.verifyFunding(receipt);
-            if (publication) verifications.push({ kind: 'funding', valid });
+            if (publication || continuation) verifications.push({ kind: 'funding', valid });
             return valid;
           },
           verifyPublication(receipt) {
-            const valid = settlement!.verifyPublication(receipt);
-            if (publication) verifications.push({ kind: 'publication', valid });
+            const valid = !pauseConfirmation && settlement!.verifyPublication(receipt);
+            if (publication || continuation) verifications.push({ kind: 'publication', valid });
             return valid;
           },
           bind(activeIdentity, activePort, notify) {
@@ -179,17 +285,27 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
             return receiptPort;
           },
         } });
-        return registered;
+        if (continuation?.failAt !== 'UNKNOWN' || !registered.ok) return registered;
+        return { ...registered, facade: { ...registered.facade, requestContinue(expected) {
+          const result = registered.facade.requestContinue(expected);
+          if (result.ok) failRootRead = true;
+          return result;
+        } } };
       } };
     },
     challengeId, configurationId: 'd3-browser-fixture', configurationVersion: '1', ruleRevision: 'D01-V1.0',
-    randomSource: randomFor(deck), seatMap, position, endpoints,
+    randomSource: challengeRandom, seatMap, position, endpoints,
     startingStacks: assembly ? new Proxy(startingStacks, { get(target, key, receiver) {
       assembly.push(`readStartingStack:${String(key)}`);
       return Reflect.get(target, key, receiver);
     } }) : startingStacks,
+    ...(continuation ? {
+      aiInitialStacks_u: continuation.aiInitialStacks_u ?? Object.freeze(Object.fromEntries(
+        seatMap.assignments.filter(({ kind }) => kind === 'ai').map(({ playerId }) => [playerId, startingStacks[playerId]]))),
+      targetHands: continuation.targetHands ?? 3,
+    } : {}),
     openingKey: `${challengeId}:opening`, handId: `${challengeId}:hand`,
-  });
+  }).finally(() => { ChipLedger.createForJointCommit = createJointLedger; });
   function act(playerId: string, selection: Selection) {
     const requestId = requests.get(playerId);
     if (!requestId) throw new Error(`No action for ${playerId}: ${JSON.stringify({ status: coordinator?.getStatus(), failures })}`);
@@ -207,7 +323,7 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
   }
 
   return {
-    funding, wire, confirmation, verifications, failures,
+    funding, wire, confirmation, verifications, failures, continuationDispatches,
     open() {
       assembly?.push('requestOpenHand');
       const opened = funding.facade.requestOpenHand();
@@ -233,6 +349,17 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
         act(position.preflopFirstActor, { actionType: 'all-in' });
         act('human', { actionType: 'all-in' });
         while (requests.size > 0) act(requests.keys().next().value!, { actionType: 'call' });
+      } else if (vector === 'continuation') {
+        if (continuation?.dedicatedWorker || stacks.length === 2) return;
+        if (continuation?.h1RaiseTo_u !== undefined) {
+          act('ai-2', { actionType: 'raise', targetTo_u: continuation.h1RaiseTo_u });
+          act('human', { actionType: 'fold' });
+          while (requests.size > 0) act(requests.keys().next().value!, { actionType: 'call' });
+          return;
+        }
+        act('ai-2', { actionType: 'call' });
+        act('human', { actionType: stacks[0] === 1 ? 'call' : 'fold' });
+        if (requests.has('ai-3')) act('ai-3', { actionType: 'call' });
       } else {
         act('ai-3', { actionType: 'call' });
         act('ai-1', { actionType: 'raise', targetTo_u: 6 });
@@ -271,9 +398,95 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
       const bridge = adapter && getFundingCommitBridge(adapter);
       return { bridge: Object.keys(bridge ?? {}), facade: Object.keys(funding.facade) };
     },
-    continue() {
+    continue(expected?: Parameters<typeof funding.facade.requestContinue>[0]) {
       const status = funding.facade.readStatus();
-      return funding.facade.requestContinue(status?.expectedPrevious ?? identity!);
+      return funding.facade.requestContinue(expected ?? status?.expectedPrevious ?? identity!);
+    },
+    act,
+    readCoordinatorStatus() { return coordinator?.getStatus(); },
+    readPublic() { return funding.facade.readPublic(); },
+    readOwnHand() { return funding.facade.readOwnHand(); },
+    hasHumanActionRequest() { return requests.has('human'); },
+    workerWire() { return wire; },
+    postStaleWorkerReply() {
+      const requestId = wire.find(({ direction }) => direction === 'request')?.message as { requestId?: string } | undefined;
+      if (!requestId?.requestId) return false;
+      for (const worker of workers) worker.postMessage({ requestId: requestId.requestId });
+      return true;
+    },
+    readCoordinator() { return coordinator!; },
+    releaseConfirmation() { pauseConfirmation = false; },
+    readRoots() {
+      return { funding: funding.readFunding(), owner: funding.readOwnerRevision(),
+        coordinator: funding.readCoordinatorRevision(), listeners: structuredClone(Object.fromEntries(endpointListenerCounts)),
+        wireCount: wire.length };
+    },
+    failJointValidation(reenter: () => void) {
+      onJointValidation = () => {
+        onJointValidation = undefined;
+        reenter();
+        coordinator!.lifecycle.revokeOpening();
+      };
+    },
+    injectContinuationFailure(kind: ContinuationFixtureOptions['failAt']) {
+      if (kind === 'B1') failRandomAfter = 6;
+      if (kind === 'B2') failListenerAfter = 1;
+      if (kind === 'C_ACCEPT') failCAdmission = true;
+    },
+    consumedRandomValues() { return consumedRandomValues; },
+    continuationEvidence() {
+      const registration = funding.readFunding().continuations.at(-1);
+      const opening = registration && getFundingCommitBridge(adapter!)?.readContinuationEvidence(
+        registration.openingKey, funding.readFunding().escrows[0]?.handId ?? '');
+      return { registration, opening, endpointListenerCounts: Object.fromEntries(endpointListenerCounts),
+        continuationEndpointsReused };
+    },
+    watchContinuationLedger(fail: boolean) {
+      const original = ChipLedger.prototype.prepare;
+      let armed = fail;
+      let opening: { ledger: ChipLedger; request: ContinuationOpenHandRequest } | undefined;
+      ChipLedger.prototype.prepare = function (permit, request) {
+        if (request.identity.type === 'OPEN_HAND' && 'handBoundaryRef' in request && request.handBoundaryRef) {
+          if (armed) {
+            armed = false;
+            throw new Error('D2-04 injected D opening candidate failure.');
+          }
+          opening = { ledger: this, request: request as ContinuationOpenHandRequest };
+        }
+        return original.call(this, permit, request);
+      };
+      return {
+        restore() { ChipLedger.prototype.prepare = original; },
+        verifyReplay(beforeCoordinator: Coordinator | undefined) {
+          if (!opening) return;
+          const { ledger, request } = opening;
+          const before = ledger.snapshot();
+          const permit = ledger.issuePermit(request.identity, 'VERIFY');
+          try {
+            const exact = ledger.replay(permit, { ...request, buyIns: [...request.buyIns].reverse() });
+            const variants = [
+              { ...request, buyIns: request.buyIns.map((item) => ({ ...item, amount_u: item.amount_u + 1 })) },
+              { ...request, buyIns: [...request.buyIns, ...request.buyIns] },
+              { ...request, sessionKey: request.handBoundaryRef.sessionKey },
+              { ...request, handBoundaryRef: { ...request.handBoundaryRef, handSettledEventId: 'wrong-event' } },
+              { ...request, expectedRootRevision: request.expectedRootRevision + 1 },
+            ].map((candidate) => ledger.replay(permit, candidate));
+            const different = { ...request, identity: { ...request.identity, openingKey: 'alternate-opening' } };
+            const execute = ledger.issuePermit(different.identity, 'EXECUTE');
+            let alternate;
+            try {
+              alternate = ledger.prepare(execute, { ...different, expectedLedgerVersion: before.ledgerVersion,
+                expectedRootRevision: before.rootRevision });
+            } finally {
+              ledger.retirePermit(execute);
+            }
+            return { original: exact.ok && exact.value === before.receipts.at(-1), variants, alternate,
+              unchanged: before === ledger.snapshot(), oldHandPermit: beforeCoordinator?.lifecycle.requestHandPermit() };
+          } finally {
+            ledger.retirePermit(permit);
+          }
+        },
+      };
     },
   };
 }
@@ -763,6 +976,154 @@ export async function startPublicationScenario(challengeId: string, fault: Publi
   } finally {
     publication.restore();
     finance.restore();
+  }
+}
+
+async function waitForSettled(table: Awaited<ReturnType<typeof tableFor>>) {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    if (table.funding.facade.readStatus()?.phase === 'SETTLED') return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`H1 did not reach C SETTLED: ${JSON.stringify({ c: table.funding.facade.readStatus(),
+    flow: table.readCoordinatorStatus(), failures: table.failures })}`);
+}
+
+export async function startContinuationScenario(challengeId: string, failAt: ContinuationFixtureOptions['failAt'] = 'none',
+  dedicatedWorker = false, scenarioOptions: Pick<ContinuationFixtureOptions,
+    'stacks' | 'cards' | 'targetHands' | 'pausePublication' | 'pauseConfirmation' | 'denyContinuation' |
+    'h1RaiseTo_u' | 'h2Action' | 'aiInitialStacks_u'> = {}) {
+  const table = await tableFor('continuation', challengeId, undefined, undefined,
+    { failAt, dedicatedWorker, ...scenarioOptions });
+  const publication = watchPublication(scenarioOptions.pausePublication ? 'before-write' : 'none',
+    () => table.funding.facade.readStatus()?.phase);
+  const ledger = table.watchContinuationLedger(failAt === 'D');
+  try {
+    const hand = table.open();
+    const h1Coordinator = table.readCoordinator();
+    const afterOpen = table.funding.readFunding();
+    const beforeReady = { status: table.funding.facade.readStatus(), attempt: table.continue(hand),
+      unchanged: afterOpen === table.funding.readFunding(),
+      humanAvailable_u: afterOpen.accounts.find(({ playerKind }) => playerKind === 'human')?.available_u };
+    table.finish();
+    if (dedicatedWorker) {
+      for (let attempt = 0; attempt < 300 && table.funding.facade.readStatus()?.phase !== 'SETTLED'; attempt += 1) {
+        if (table.hasHumanActionRequest()) {
+          table.act('human', { actionType: 'fold' });
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    await publication.done;
+    let beforePublication;
+    if (scenarioOptions.pausePublication) {
+      const paused = table.funding.readFunding();
+      const status = table.funding.facade.readStatus();
+      const attempt = table.continue(status?.expectedPrevious ?? hand);
+      beforePublication = { status, attempt, unchanged: table.funding.readFunding() === paused,
+        archive: await readRows() };
+      publication.restore();
+      await table.funding.reconcilePublication();
+    }
+    let beforeConfirmation;
+    if (scenarioOptions.pauseConfirmation) {
+      await table.funding.reconcilePublication();
+      const status = table.funding.facade.readStatus();
+      const root = table.funding.readFunding();
+      const attempt = table.continue(status?.expectedPrevious ?? hand);
+      beforeConfirmation = { status, attempt, unchanged: root === table.funding.readFunding(),
+        archive: await readRows(), verifications: [...table.verifications] };
+      table.releaseConfirmation();
+      await table.funding.reconcilePublication();
+    }
+    await waitForSettled(table);
+    const settledStatus = table.funding.facade.readStatus();
+    const previous = settledStatus?.expectedPrevious;
+    if (!previous) throw new Error('The settled H1 lacks its exact continuation permission.');
+    const beforeRoots = table.readRoots();
+    const before = beforeRoots.funding;
+    const beforePublicHand = table.readPublic();
+    const beforeOwnHand = table.readOwnHand();
+    const initialPermit = h1Coordinator.lifecycle.requestHandPermit();
+    const archiveBeforeContinuation = await readRows();
+    const locks = await readAdmissionLocks();
+    if (scenarioOptions.denyContinuation === 'permit') h1Coordinator.lifecycle.revokeHand();
+    if (scenarioOptions.denyContinuation === 'lock') await table.close();
+    let reentry;
+    if (failAt === 'JOINT') table.failJointValidation(() => { reentry = table.continue(previous); });
+    if (failAt === 'B1' || failAt === 'B2' || failAt === 'C_ACCEPT') table.injectContinuationFailure(failAt);
+    const first = table.continue(previous);
+    const rootsAfterFirst = table.readRoots();
+    const afterFirst = rootsAfterFirst.funding;
+    const statusAfterFirst = table.funding.facade.readStatus();
+    const failurePermit = h1Coordinator.lifecycle.requestHandPermit();
+    const frozen = failAt === 'C_ACCEPT' || failAt === 'UNKNOWN' || failAt === 'LOST_OPEN_RESULT';
+    const retry = first.ok || frozen || scenarioOptions.denyContinuation ? undefined : table.continue(previous);
+    const afterRetry = table.funding.readFunding();
+    const accepted = retry?.ok ? retry : first.ok ? first : undefined;
+    const evidence = table.continuationEvidence();
+    const beforeReplay = table.readRoots();
+    const replays = accepted || frozen ? await Promise.all([previous, previous].map((request) =>
+      Promise.resolve().then(() => table.continue(request)))) : [];
+    const [replay] = replays;
+    const afterReplay = table.funding.readFunding();
+    const afterReplayRoots = table.readRoots();
+    const receipt = evidence.opening;
+    const originalKeys = receipt ? {
+      verified: table.funding.readCommittedContinuation(receipt.openingKey, receipt.fundingReceipt.escrow.sessionKey),
+      staleSession: table.funding.readCommittedContinuation(receipt.openingKey, hand.sessionKey),
+      wrongOpening: table.funding.readCommittedContinuation('wrong-opening', receipt.fundingReceipt.escrow.sessionKey),
+    } : undefined;
+    const stale = accepted ? [
+      table.continue({ ...previous, sessionKey: 'stale-session' }),
+      table.continue({ ...previous, planId: 'stale-plan' }),
+      table.continue({ ...previous, handId: 'alternate-hand' }),
+    ] : [];
+    const ledgerReplay = accepted ? ledger.verifyReplay(h1Coordinator) : undefined;
+    const bypass = accepted || frozen ? table.funding.facade.requestOpenHand({ seatIds: [] }) : undefined;
+    const h2 = accepted && table.readCoordinatorStatus();
+    const h2BeforeAction = table.funding.readFunding();
+    const h2HumanRequest = table.hasHumanActionRequest();
+    if (accepted && h2HumanRequest && scenarioOptions.h2Action !== 'none') {
+      table.act('human', { actionType: scenarioOptions.h2Action ?? 'fold' });
+    }
+    const frozenReads = frozen ? {
+      publicHand: table.readPublic(), ownHand: table.readOwnHand(), events: table.funding.facade.readEvents(null),
+      action: table.funding.facade.requestAction('no-permit', { actionType: 'fold' }),
+    } : undefined;
+    const archiveRows = await readRows();
+    const h2Status = table.funding.facade.readStatus();
+    const h3 = accepted && h2Status?.expectedPrevious ? table.continue(h2Status.expectedPrevious) : undefined;
+    return {
+      hand, previous, beforeReady, beforePublication, beforeConfirmation, settledStatus, archiveBeforeContinuation, locks,
+      finalLocks: await readAdmissionLocks(), verifications: table.verifications,
+      publicationTimeline: publication.timeline, beforeRoots, rootsAfterFirst, beforeReplay, afterReplayRoots,
+      initialPermit, failurePermit, reentry, replays, originalKeys, stale, ledgerReplay, bypass, frozenReads,
+      before: { ledgerVersion: before.ledgerVersion, rootRevision: before.rootRevision,
+        accounts: before.accounts, escrow: before.escrows[0],
+        publicHand: beforePublicHand, ownHand: beforeOwnHand,
+        terminalEntries: before.entries.filter(({ type }) => type === 'PAYOUT' || type === 'REFUND') },
+      first, afterFirst: { ledgerVersion: afterFirst.ledgerVersion, rootRevision: afterFirst.rootRevision,
+        unchanged: afterFirst === before, cStatus: statusAfterFirst },
+      retry, afterRetry: { ledgerVersion: afterRetry.ledgerVersion, rootRevision: afterRetry.rootRevision,
+        unchanged: afterRetry === before },
+      accepted, replay, replaySameIdentity: !!accepted && !!replay?.ok &&
+        replay.identity.sessionKey === accepted.identity.sessionKey && replay.identity.handId === accepted.identity.handId,
+      replayRootsUnchanged: afterReplay === beforeReplay.funding && afterReplay === h2BeforeAction &&
+        beforeReplay.owner?.rootId === afterReplayRoots.owner?.rootId &&
+        beforeReplay.coordinator === afterReplayRoots.coordinator,
+      h2: h2 && { version: h2.version, cursor: h2.cursor, hand: h2.hand, next: h2.next },
+      h2Status, h3, funding: afterReplay,
+      evidence, h2ActionRequestAvailable: !!h2HumanRequest, archiveRows, afterH2Action: table.funding.readFunding(),
+      continuationDispatches: table.continuationDispatches,
+      workerWire: table.workerWire(), staleReplySent: dedicatedWorker ? table.postStaleWorkerReply() : false,
+      consumedRandomValues: table.consumedRandomValues(),
+      browser: { userAgent: navigator.userAgent, platform: navigator.platform, origin: location.origin,
+        secure: isSecureContext, webLocks: !!navigator.locks, dedicatedWorker },
+    };
+  } finally {
+    ledger.restore();
+    publication.restore();
   }
 }
 

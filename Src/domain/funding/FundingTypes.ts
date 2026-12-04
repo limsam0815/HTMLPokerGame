@@ -226,7 +226,7 @@ export interface SettleHandRequest extends ExpectedFundingVersions {
   readonly plan: TerminalFundingPlan;
 }
 
-export type FundingRequest = InitializeRequest | OpenHandRequest | ActionRequest;
+export type FundingRequest = InitializeRequest | OpenHandRequest | ContinuationOpenHandRequest | ActionRequest;
 
 type NormalizedValue = string | number | boolean | null | readonly NormalizedValue[];
 export type NormalizedFundingPayload = readonly [
@@ -323,6 +323,7 @@ export interface FundingReceipt extends ExpectedFundingVersions {
   readonly committedRootRevision: number;
   readonly transactionId: string;
   readonly entryIds: readonly string[];
+  readonly buyIns?: readonly BuyInApplied[];
   readonly zeroAmountRecord?: ZeroAmountRecord;
   readonly accounts: readonly PlayerAccount[];
   readonly escrow?: HandEscrow;

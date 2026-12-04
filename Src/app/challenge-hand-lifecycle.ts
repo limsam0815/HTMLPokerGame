@@ -51,10 +51,16 @@ interface OpeningIntent {
 
 type Opening = Pick<HandFlowCoordinatorOptions, 'openingKey' | 'seatMap' | 'endpoints'> & {
   readonly grant: CommittedBlindsGrant;
+  readonly readCommittedOpening?: () => HandIdentity | undefined;
 };
+type MatchOutcome = 'PLAYER_ELIMINATED' | 'PLAYER_SURVIVED' | 'MATCH_CONTINUES';
 
 interface TrustedChallenge extends Pick<HandFlowCoordinatorOptions, 'challengeId' | 'funding' | 'randomSource'> {
   prepareOpening(intent: OpeningIntent, profile: ApprovedRuleProfile): Opening;
+  readMatchOutcome?(identity: HandIdentity, commit: AcceptedCommit): MatchOutcome | undefined;
+  prepareContinuation?(identity: HandIdentity, commit: AcceptedCommit):
+    | { readonly outcome: 'PLAYER_ELIMINATED' | 'PLAYER_SURVIVED' }
+    | { readonly outcome: 'MATCH_CONTINUES'; readonly opening: Opening };
   canContinue?(identity: HandIdentity): boolean;
   readonly settlement?: SettlementBinding;
 }
@@ -71,9 +77,10 @@ type Failure = { readonly ok: false; readonly code: string };
 type OpeningResult = Failure | { readonly ok: true; readonly identity: HandIdentity };
 type Status = {
   readonly identity: HandIdentity;
-  readonly phase: 'WAITING' | 'READY' | 'REJECTED' | 'SETTLED';
+  readonly phase: 'WAITING' | 'READY' | 'REJECTED' | 'SETTLED' | 'FROZEN';
   readonly code?: string;
   readonly expectedPrevious?: ExpectedPreviousHand;
+  readonly matchOutcome?: MatchOutcome;
 };
 
 export interface ChallengeHandLifecycleFacade {
@@ -101,6 +108,7 @@ interface ActiveHand {
   receiptPort?: SettlementCommitReceiptPort;
   checkingReceipt: boolean;
   commit?: AcceptedCommit;
+  matchOutcome?: MatchOutcome;
   receiptConflict: boolean;
   deliveryUnconfirmed: boolean;
   readyNotified: boolean;
@@ -180,6 +188,7 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
   const challenges = new Set<string>();
   const receiptPorts = new WeakSet<SettlementCommitReceiptPort>();
   const eventOwners = new Map<string, HandIdentity>();
+  const continuationResults = new Map<string, { readonly expected: ExpectedPreviousHand; readonly result: OpeningResult }>();
   let applicationChallenge: ChallengeHandLifecycleFacade | undefined;
 
   function registerChallenge(config: TrustedChallenge) {
@@ -189,6 +198,8 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
     const { challengeId, funding, randomSource } = config;
     if (!challengeId.trim() || challenges.has(challengeId)) return fail('CHALLENGE_ALREADY_REGISTERED');
     const prepareOpening = config.prepareOpening.bind(config);
+    const readMatchOutcome = config.readMatchOutcome?.bind(config);
+    const prepareContinuation = config.prepareContinuation?.bind(config);
     const canContinue = config.canContinue?.bind(config);
     const authority = config.settlement;
     const settlement = authority && {
@@ -202,6 +213,7 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
     let openingReserved = false;
     let checkingContinue = false;
     let failedOpening: Failure | undefined;
+    let frozenContinuation: HandIdentity | undefined;
     function ownsProfile(): boolean {
       const registered = ruleRegistry.resolve(ruleSelection);
       return registered.ok && registered.profile === profile && ruleRegistry.owns(profile);
@@ -235,6 +247,7 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
         if (!hand.commit) {
           eventOwners.set(commit.eventId, hand.identity);
           hand.commit = commit;
+          hand.matchOutcome = readMatchOutcome?.(hand.identity, commit);
         }
       } catch {
         // An unavailable authority cannot confirm a new settlement.
@@ -296,24 +309,26 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
       }
     }
 
-    function open(intent: OpeningIntent, previous?: ActiveHand): OpeningResult {
+    function open(intent: OpeningIntent, previous?: ActiveHand, continuationOpening?: Opening): OpeningResult {
+      const retryableContinuation = !!previous && continuationOpening !== undefined;
       if (current !== previous) return fail('STALE_PREVIOUS_HAND');
       if (!ownsProfile()) return fail('RULE_PROFILE_MISMATCH');
       let coordinator: HandFlowCoordinator | undefined;
       let hand: ActiveHand | undefined;
       let queuedTerminal: TerminalHandOff | undefined;
       let terminalFailed = false;
-      let openingCompleted = false;
+      let openingCommitted = false;
+      let committedIdentity: HandIdentity | undefined;
       try {
-        const opening = prepareOpening(intent, profile);
-        if (!ownsProfile()) return failedOpening = fail('RULE_PROFILE_MISMATCH');
-        if (previous?.terminal.readState().status === 'REJECTED') return failedOpening = fail('TERMINAL_REJECTED');
-        if (previous?.receiptConflict) return failedOpening = fail('SETTLEMENT_RECEIPT_CONFLICT');
+        const opening = continuationOpening ?? prepareOpening(intent, profile);
+        if (!ownsProfile()) return previous ? fail('RULE_PROFILE_MISMATCH') : failedOpening = fail('RULE_PROFILE_MISMATCH');
+        if (previous?.terminal.readState().status === 'REJECTED') return previous ? fail('TERMINAL_REJECTED') : failedOpening = fail('TERMINAL_REJECTED');
+        if (previous?.receiptConflict) return previous ? fail('SETTLEMENT_RECEIPT_CONFLICT') : failedOpening = fail('SETTLEMENT_RECEIPT_CONFLICT');
         if (previous && previous.coordinator.lifecycle.requestHandPermit() === undefined) {
-          return failedOpening = fail('CONTINUATION_NOT_ALLOWED');
+          return fail('CONTINUATION_NOT_ALLOWED');
         }
         const human = opening.endpoints.filter((endpoint) => endpoint.kind === 'human');
-        if (human.length > 1) return failedOpening = fail('UNAUTHORIZED_HUMAN_SEAT');
+        if (human.length > 1) return previous ? fail('UNAUTHORIZED_HUMAN_SEAT') : failedOpening = fail('UNAUTHORIZED_HUMAN_SEAT');
         const listeners = new WeakMap<
           (event: MessageEvent<unknown>) => void, (event: MessageEvent<unknown>) => void
         >();
@@ -332,8 +347,10 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
             if (wrapped) endpoint.removeMessageListener(wrapped);
           },
         });
-        if (previous && !previous.coordinator.revoke()) return failedOpening = fail('PREVIOUS_HAND_CLOSE_FAILED');
-        current = undefined;
+        if (previous && !retryableContinuation) {
+          if (!previous.coordinator.revoke()) return failedOpening = fail('PREVIOUS_HAND_CLOSE_FAILED');
+          current = undefined;
+        }
         coordinator = host.createCoordinator({
           openingKey: opening.openingKey, seatMap: opening.seatMap, endpoints, challengeId,
           funding, randomSource, ruleRevision: profile.ruleRevision,
@@ -350,10 +367,12 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
         });
         coordinator.lifecycle.beginOpening();
         const opened = coordinator.open(opening.grant);
-        coordinator.lifecycle.revokeOpening();
-        if (!opened.ok) return failedOpening = fail(opened.code);
+        if (!opened.ok) return retryableContinuation ? fail(opened.code) : failedOpening = fail(opened.code);
+        openingCommitted = true;
         const { version } = opened.status;
         const identity = Object.freeze({ challengeId, sessionKey: version.sessionKey, handId: version.handId });
+        committedIdentity = identity;
+        coordinator.lifecycle.revokeOpening();
         const terminal = createTerminalSettlementRuntime(coordinator, identity, profile.ruleRevision,
           opening.seatMap.definition.version, ownsProfile, () => hand !== undefined && current === hand);
         hand = {
@@ -362,10 +381,14 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
         };
         const boundHand = hand;
         current = hand;
-        openingCompleted = true;
         if (version.ruleRevision !== profile.ruleRevision || !ownsProfile()) {
           terminal.reject('TERMINAL_RULE_MISMATCH');
+          if (previous) frozenContinuation = identity;
           return fail('RULE_PROFILE_MISMATCH');
+        }
+        if (previous && retryableContinuation && !previous.coordinator.revoke()) {
+          frozenContinuation = identity;
+          return fail('PREVIOUS_HAND_CLOSE_FAILED');
         }
         if (terminalFailed) terminal.reject('TERMINAL_INVALID_ELIGIBILITY');
         if (terminal.readState().status !== 'REJECTED') {
@@ -388,22 +411,46 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
           drive(hand);
           confirmSettlement(hand);
         }
+        if (retryableContinuation && terminal.readState().status === 'REJECTED') {
+          frozenContinuation = identity;
+          return fail('CONTINUATION_ADMISSION_FAILED');
+        }
         return Object.freeze({ ok: true, identity });
       } catch {
         hand?.terminal.reject('TERMINAL_SOURCE_CONFLICT');
-        return failedOpening = fail('OPENING_FAILED');
+        if (openingCommitted) {
+          frozenContinuation = committedIdentity;
+          return fail('CONTINUATION_ADMISSION_FAILED');
+        }
+        return retryableContinuation ? fail('OPENING_FAILED') : failedOpening = fail('OPENING_FAILED');
       } finally {
-        if (!openingCompleted) coordinator?.revoke();
+        if (!openingCommitted && coordinator) {
+          try {
+            const committed = continuationOpening?.readCommittedOpening?.();
+            if (committed) {
+              frozenContinuation = committed;
+              previous?.coordinator.revoke();
+            } else {
+              coordinator.revoke();
+            }
+          } catch {
+            if (retryableContinuation) frozenContinuation = previous.identity;
+          }
+        }
       }
     }
 
     function startNextHand(expected: HandIdentity & Partial<ExpectedPreviousHand>): OpeningResult {
+      if (!expected || typeof expected !== 'object') return fail('STALE_PREVIOUS_HAND');
+      const requestKey = JSON.stringify([expected.challengeId, expected.sessionKey, expected.handId]);
+      const replay = continuationResults.get(requestKey);
+      if (replay) return matchesPrevious(expected, replay.expected) ? replay.result : fail('STALE_PREVIOUS_HAND');
+      if (frozenContinuation) return fail('CONTINUATION_FROZEN');
       const hand = current;
       if (!hand) return failedOpening ?? fail('PREVIOUS_HAND_NOT_SETTLED');
       if (openingReserved || checkingContinue || hand.checkingReceipt) return fail('OPENING_IN_PROGRESS');
       checkingContinue = true;
       try {
-        if (!expected || typeof expected !== 'object') return fail('STALE_PREVIOUS_HAND');
         const { challengeId, sessionKey, handId, planId, handRevision, bettingRevision, ruleRevision, seatMapVersion } = expected;
         const request = { challengeId, sessionKey, handId, planId, handRevision, bettingRevision, ruleRevision, seatMapVersion };
         if (!sameHand(request, hand.identity)) return fail('STALE_PREVIOUS_HAND');
@@ -419,15 +466,30 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
         if (hand.terminal.readState().status === 'REJECTED') return fail('TERMINAL_REJECTED');
         if (!hand.commit) return fail('PREVIOUS_HAND_NOT_SETTLED');
         if (hand.receiptConflict) return fail('SETTLEMENT_RECEIPT_CONFLICT');
-        if (failedOpening) return failedOpening;
-        if (canContinue?.(hand.identity) !== true || hand.coordinator.lifecycle.requestHandPermit() === undefined) {
-          return fail('CONTINUATION_NOT_ALLOWED');
-        }
+        if (hand.matchOutcome && hand.matchOutcome !== 'MATCH_CONTINUES') return fail(hand.matchOutcome);
+        if (hand.coordinator.lifecycle.requestHandPermit() === undefined) return fail('CONTINUATION_NOT_ALLOWED');
         if (hand.terminal.readState().status === 'REJECTED') return fail('TERMINAL_REJECTED');
         if (hand.receiptConflict) return fail('SETTLEMENT_RECEIPT_CONFLICT');
-        return open(Object.freeze({}), hand);
+        if (!prepareContinuation) {
+          if (canContinue?.(hand.identity) !== true) return fail('CONTINUATION_NOT_ALLOWED');
+          const result = open(Object.freeze({}), hand);
+          if (result.ok) continuationResults.set(requestKey, Object.freeze({
+            expected: expectedPrevious(state.plan), result,
+          }));
+          return result;
+        }
+        const continuation = prepareContinuation(hand.identity, hand.commit);
+        if (continuation.outcome !== 'MATCH_CONTINUES') {
+          hand.matchOutcome = continuation.outcome;
+          return fail(continuation.outcome);
+        }
+        const result = open(Object.freeze({}), hand, continuation.opening);
+        if (result.ok) continuationResults.set(requestKey, Object.freeze({
+          expected: expectedPrevious(state.plan), result,
+        }));
+        return result;
       } catch {
-        return fail('CONTINUATION_NOT_ALLOWED');
+        return fail(frozenContinuation ? 'CONTINUATION_FROZEN' : 'CONTINUATION_NOT_ALLOWED');
       } finally {
         checkingContinue = false;
       }
@@ -451,6 +513,7 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
       },
       requestContinue: startNextHand,
       requestAction(requestId, selection) {
+        if (frozenContinuation) return fail('CONTINUATION_FROZEN');
         const hand = current;
         if (!hand?.humanEndpoint) return fail('UNAUTHORIZED');
         const state = hand.terminal.readState();
@@ -461,6 +524,7 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
         return result.ok ? Object.freeze({ ok: true, duplicate: result.duplicate }) : fail(result.code);
       },
       readStatus() {
+        if (frozenContinuation) return Object.freeze({ identity: frozenContinuation, phase: 'FROZEN' });
         if (!current) return;
         const { identity, terminal, commit, receiptConflict, deliveryUnconfirmed } = current;
         const state = terminal.readState();
@@ -468,20 +532,23 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
         if (state.status === 'WAITING') return Object.freeze({ identity, phase: 'WAITING' });
         return Object.freeze({
           identity, phase: commit ? 'SETTLED' : 'READY', expectedPrevious: expectedPrevious(state.plan),
+          ...(current.matchOutcome === undefined ? {} : { matchOutcome: current.matchOutcome }),
           code: receiptConflict ? 'SETTLEMENT_RECEIPT_CONFLICT' : deliveryUnconfirmed ? 'DELIVERY_UNCONFIRMED' : undefined,
         });
       },
-      readPublic: () => current?.coordinator.readPublic(),
+      readPublic: () => frozenContinuation ? undefined : current?.coordinator.readPublic(),
       readOwnHand() {
-        if (!current?.humanEndpoint) return;
+        if (frozenContinuation || !current?.humanEndpoint) return;
         const result = current.coordinator.uiAccess(current.humanEndpoint)?.ownHand.read();
         return result?.ok ? result.value : undefined;
       },
-      readEvents: (after) => current?.coordinator.readEvents(after) ?? { ok: false, code: 'SESSION_CLOSED' },
+      readEvents: (after) => (!frozenContinuation && current?.coordinator.readEvents(after)) ||
+        { ok: false, code: 'SESSION_CLOSED' },
     });
     challenges.add(challengeId);
     applicationChallenge ??= facade;
-    return Object.freeze({ ok: true as const, facade });
+    return Object.freeze({ ok: true as const, facade,
+      freezeContinuation(identity: HandIdentity) { frozenContinuation = identity; } });
   }
 
   const facade = Object.freeze<ChallengeHandLifecycleFacade>({

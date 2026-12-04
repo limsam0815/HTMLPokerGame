@@ -1,10 +1,11 @@
 import { isPhysicalSeatId } from '../seat-map/PhysicalSeat';
 import { isFundingAmount } from './FundingTypes';
 import type {
-  ActionIdentity, ActionRequest, AmountU, ChallengePlayer, FundingCandidate, FundingConfiguration, FundingErrorCode, FundingIdentity,
+  ActionIdentity, ActionRequest, AmountU, BuyInApplied, ChallengePlayer, ContinuationOpenHandRequest, ContinuationRegistration,
+  FundingCandidate, FundingConfiguration, FundingErrorCode, FundingIdentity,
   FundingPermit, FundingReceipt, FundingRequest, FundingResult, FundingScope, FundingTransaction, FundingVersions,
   HandCommandReceipt, HandFundingIdentity, InitializeRequest, LedgerEntry, LedgerRoot, NormalizedFundingPayload,
-  NormalizedFundingRequest, OpenHandRequest, OpeningPlayer, PlayerAccount, PlayerPayment, ZeroAmountRecord,
+  HandBoundaryRef, NormalizedFundingRequest, OpenHandRequest, OpeningPlayer, PlayerAccount, PlayerPayment, ZeroAmountRecord,
   HandEscrow, PreparedSettlement, SettlementBinding, SettlementPlanReadPort, SettlementFundingReceipt,
   SettleHandIdentity, TerminalFundingEvidence, TerminalFundingPlan,
 } from './FundingTypes';
@@ -22,6 +23,8 @@ interface PreparedMovement {
   readonly escrow?: HandEscrow;
   readonly entries: readonly EntryDraft[];
   readonly zeroAmountRecord?: ZeroAmountRecord;
+  readonly buyIns?: readonly Omit<BuyInApplied, 'ledgerVersion' | 'rootRevision' | 'openingTransactionId'>[];
+  readonly continuationBoundary?: ContinuationOpenHandRequest['handBoundaryRef'];
 }
 
 class PublishedRoot {
@@ -201,6 +204,14 @@ function copyOpeningPlayer(player: OpeningPlayer): OpeningPlayer {
   return { playerId: id(player.playerId), physicalSeatId, initial_u: amount(player.initial_u) };
 }
 
+function copyHandBoundaryRef(input: HandBoundaryRef): HandBoundaryRef {
+  return Object.freeze({
+    challengeId: id(input.challengeId), sessionKey: id(input.sessionKey), handId: id(input.handId),
+    fundingTransactionId: id(input.fundingTransactionId), handSettledEventId: id(input.handSettledEventId),
+    authorityReference: id(input.authorityReference), ruleRevision: id(input.ruleRevision),
+  });
+}
+
 function copyChallengePlayer(player: ChallengePlayer): ChallengePlayer {
   const playerKind = player.playerKind;
   requireValid(playerKind === 'human' || playerKind === 'ai');
@@ -226,8 +237,11 @@ function copyRequest(request: FundingRequest, scope: FundingScope, actionId: str
       };
     }
     case 'OPEN_HAND': {
-      const input = request as OpenHandRequest;
-      requireValid(input.handBoundaryRef === undefined && input.buyIns === undefined);
+      const input = request as OpenHandRequest | ContinuationOpenHandRequest;
+      const boundary = input.handBoundaryRef;
+      const buyIns = input.buyIns;
+      if (boundary === undefined) requireValid(buyIns === undefined);
+      else requireValid(Array.isArray(buyIns));
       const sessionKey = id(input.sessionKey);
       const buttonSeatId = input.buttonSeatId;
       requireValid(isPhysicalSeatId(buttonSeatId) && Array.isArray(input.blinds) && input.blinds.length === 2);
@@ -243,10 +257,21 @@ function copyRequest(request: FundingRequest, scope: FundingScope, actionId: str
         };
       });
       requireValid(blinds[0].blind !== blinds[1].blind && blinds[0].playerId !== blinds[1].playerId);
-      return {
+      const common = {
         identity: scope, ...versions, sessionKey, ruleRevision, seatMapVersion: id(input.seatMapVersion),
         buttonSeatId, players: stablePlayers(input.players, copyOpeningPlayer), blinds,
       };
+      if (boundary === undefined) return common as OpenHandRequest;
+      const handBoundaryRef = copyHandBoundaryRef(boundary);
+      requireValid(handBoundaryRef.challengeId === scope.challengeId && handBoundaryRef.ruleRevision === ruleRevision);
+      const copiedBuyIns = Array.from(buyIns!, ({ playerId, physicalSeatId, amount_u }) => {
+        const player = copyOpeningPlayer({ playerId, physicalSeatId, initial_u: amount_u });
+        requireValid(player.initial_u > 0, 'INVALID_AMOUNT');
+        return { playerId: player.playerId, physicalSeatId: player.physicalSeatId, amount_u: player.initial_u };
+      });
+      requireValid(new Set(copiedBuyIns.map(({ playerId }) => playerId)).size === copiedBuyIns.length);
+      copiedBuyIns.sort((left, right) => left.playerId < right.playerId ? -1 : Number(left.playerId > right.playerId));
+      return { ...common, handBoundaryRef, buyIns: copiedBuyIns };
     }
     case 'ACTION': {
       const input = request as ActionRequest;
@@ -284,13 +309,20 @@ function normalize(request: FundingRequest, key: string): NormalizedFundingReque
       break;
     }
     case 'OPEN_HAND': {
-      const input = request as OpenHandRequest;
+      const input = request as OpenHandRequest | ContinuationOpenHandRequest;
+      const continuation = input.handBoundaryRef === undefined ? [] : [
+        'CONTINUATION', input.handBoundaryRef.challengeId, input.handBoundaryRef.sessionKey,
+        input.handBoundaryRef.handId, input.handBoundaryRef.fundingTransactionId,
+        input.handBoundaryRef.handSettledEventId, input.handBoundaryRef.authorityReference,
+        input.handBoundaryRef.ruleRevision,
+      ];
       // The session key is an opening result bound to the stored escrow.
       payload = [
-        ...prefix, identity.openingKey, identity.handId, 'FIRST_HAND', input.buttonSeatId,
+        ...prefix, identity.openingKey, identity.handId,
+        ...(continuation.length ? continuation : ['FIRST_HAND']), input.buttonSeatId,
         input.ruleRevision, input.seatMapVersion,
         input.players.map(({ playerId, physicalSeatId, initial_u }) => [playerId, physicalSeatId, initial_u]),
-        [], // No continuation buy-ins on the first hand.
+        input.buyIns?.map(({ playerId, physicalSeatId, amount_u }) => [playerId, physicalSeatId, amount_u]) ?? [],
         input.blinds.map(({ blind, playerId, physicalSeatId, amount_u, from, to }) =>
           [blind, playerId, physicalSeatId, amount_u, [from.kind, from.playerId], [to.kind, to.handId]]),
       ];
@@ -332,22 +364,82 @@ function sameHand(left: HandFundingIdentity, right: HandFundingIdentity): boolea
   return left.challengeId === right.challengeId && left.sessionKey === right.sessionKey && left.handId === right.handId;
 }
 
-function openHand(root: LedgerRoot, request: OpenHandRequest): PreparedMovement {
+function openHand(root: LedgerRoot, request: OpenHandRequest | ContinuationOpenHandRequest): PreparedMovement {
   requireValid(root.accounts.length > 0, 'STALE_SOURCE');
-  requireValid(root.escrows.length === 0, 'TRANSACTION_CONFLICT');
   requireValid(root.configuration?.ruleRevision === request.ruleRevision, 'STALE_SOURCE');
+  const boundary = request.handBoundaryRef;
+  const priorEscrow = boundary === undefined ? undefined : root.escrows[0];
+  if (boundary === undefined) requireValid(root.escrows.length === 0, 'TRANSACTION_CONFLICT');
+  else {
+    requireValid(root.escrows.length === 1 && priorEscrow?.status === 'SETTLED' &&
+      sameHand(priorEscrow, boundary) && priorEscrow.ruleRevision === boundary.ruleRevision, 'STALE_SOURCE');
+    requireValid(!root.continuations.some(({ handBoundaryRef }) =>
+      handBoundaryRef.handSettledEventId === boundary.handSettledEventId), 'TRANSACTION_CONFLICT');
+    const settlement = root.transactions.find(({ receipt }) => receipt.identity.type === 'SETTLE_HAND' &&
+      sameHand(receipt.identity, boundary));
+    requireValid(settlement?.transactionId === boundary.fundingTransactionId &&
+      (settlement.receipt as FundingReceipt & { readonly handSettledEventId?: string }).handSettledEventId ===
+        boundary.handSettledEventId && root.pendingEvents.some(({ event }) =>
+        event.eventId === boundary.handSettledEventId && event.fundingTransactionId === boundary.fundingTransactionId),
+      'STALE_SOURCE');
+    requireValid(boundary.authorityReference.trim().length > 0, 'UNAUTHORIZED');
+  }
+
   const { handId, openingKey } = request.identity;
   const { sessionKey, ruleRevision, seatMapVersion, buttonSeatId, players } = request;
   requireValid(players.some((player) => player.physicalSeatId === buttonSeatId) && players.length === root.accounts.length);
+  let accounts = root.accounts;
+  let totalInjected_u = root.totalInjected_u;
+  const entries: EntryDraft[] = [];
+  let buyIns: PreparedMovement['buyIns'];
+  if (boundary !== undefined) {
+    const continuation = request as ContinuationOpenHandRequest;
+    const eligible = root.accounts.filter(({ playerKind, available_u }) => playerKind === 'ai' && available_u === 0);
+    requireValid(continuation.buyIns.length === eligible.length, 'STALE_SOURCE');
+    const expected = eligible.map((account) => ({
+      playerId: account.playerId, physicalSeatId: account.physicalSeatId, amount_u: account.initial_u,
+    })).sort((left, right) => left.playerId < right.playerId ? -1 : Number(left.playerId > right.playerId));
+    requireValid(expected.every((item, index) => {
+      const supplied = continuation.buyIns[index];
+      return supplied?.playerId === item.playerId && supplied.physicalSeatId === item.physicalSeatId &&
+        supplied.amount_u === item.amount_u && supplied.amount_u > 0;
+    }), 'STALE_SOURCE');
+    const events = expected.map((item) => {
+      const account = root.accounts.find(({ playerId }) => playerId === item.playerId)!;
+      const eventId = JSON.stringify(['s2-06d-buy-in-v1', root.challengeId, boundary.sessionKey,
+        boundary.handId, account.playerId]);
+      return Object.freeze({
+        type: 'BuyInApplied' as const, eventId, aiId: account.playerId, amount_u: item.amount_u,
+        handBoundaryRef: boundary, stateRevision: root.ledgerVersion, challengeId: root.challengeId,
+        physicalSeatId: account.physicalSeatId,
+      });
+    });
+    buyIns = Object.freeze(events);
+    totalInjected_u = events.reduce((sum, event) => add(sum, event.amount_u), totalInjected_u);
+    accounts = root.accounts.map((account) => {
+      const event = events.find(({ aiId }) => aiId === account.playerId);
+      return event ? {
+        ...account, available_u: add(account.available_u, event.amount_u),
+        totalInjected_u: add(account.totalInjected_u, event.amount_u),
+        buyInCount: add(account.buyInCount, 1),
+      } : account;
+    });
+    for (const event of events) {
+      entries.push({ ...request.identity, sessionKey: request.sessionKey, type: 'BUY_IN', playerId: event.aiId,
+        physicalSeatId: event.physicalSeatId, amount_u: event.amount_u,
+        from: { kind: 'CHALLENGE_BUY_IN' }, to: { kind: 'PLAYER', playerId: event.aiId },
+        handBoundaryRef: boundary, eventId: event.eventId });
+    }
+  }
+
   for (const player of players) {
-    const account = root.accounts.find(({ playerId }) => playerId === player.playerId);
+    const account = accounts.find(({ playerId }) => playerId === player.playerId);
     requireValid(account?.physicalSeatId === player.physicalSeatId, 'UNAUTHORIZED');
     requireValid(account.available_u === player.initial_u, 'STALE_SOURCE');
   }
   let held_u = 0;
   const hand = { challengeId: root.challengeId, sessionKey, handId, openingKey };
   const payments = new Map<string, AmountU>();
-  const entries: EntryDraft[] = [];
   for (const { playerId, physicalSeatId, amount_u, blind, from, to } of request.blinds) {
     const player = players.find((seat) => seat.playerId === playerId);
     requireValid(player?.physicalSeatId === physicalSeatId, 'INVALID_TRANSFER');
@@ -358,15 +450,15 @@ function openHand(root: LedgerRoot, request: OpenHandRequest): PreparedMovement 
     entries.push({ ...hand, type: 'BLIND', playerId, physicalSeatId, blind, amount_u, from, to });
   }
   const paidByPlayer_u = players.map(({ playerId }) => ({ playerId, amount_u: payments.get(playerId) ?? 0 }));
-  const accounts = root.accounts.map((account) => {
+  accounts = accounts.map((account) => {
     const payment = payments.get(account.playerId);
     return payment === undefined ? account : { ...account, available_u: debit(account.available_u, payment) };
   });
   const escrow: HandEscrow = {
     ...hand, ruleRevision, seatMapVersion, buttonSeatId, players, paidByPlayer_u, held_u,
-    initialTotal_u: root.totalInjected_u, status: 'OPEN',
+    initialTotal_u: totalInjected_u, status: 'OPEN',
   };
-  return { accounts, totalInjected_u: root.totalInjected_u, escrow, entries };
+  return { accounts, totalInjected_u, escrow, entries, buyIns, continuationBoundary: boundary };
 }
 
 function postAction(root: LedgerRoot, request: ActionRequest, transactionId: string): PreparedMovement {
@@ -429,7 +521,7 @@ function createNext(
       movement = initialize(original, request as InitializeRequest);
       break;
     case 'OPEN_HAND':
-      movement = openHand(original, request as OpenHandRequest);
+      movement = openHand(original, request as OpenHandRequest | ContinuationOpenHandRequest);
       break;
     case 'ACTION':
       movement = postAction(original, request as ActionRequest, transactionId);
@@ -446,11 +538,19 @@ function createNext(
     };
   });
   const { accounts, escrow, totalInjected_u, zeroAmountRecord, configuration } = movement;
+  const buyIns: readonly BuyInApplied[] | undefined = movement.buyIns?.map((event) => Object.freeze({
+    ...event, ledgerVersion, rootRevision, openingTransactionId: transactionId,
+  }));
+  const continuation: ContinuationRegistration | undefined = movement.continuationBoundary === undefined
+    ? undefined
+    : Object.freeze({ handBoundaryRef: movement.continuationBoundary, openingKey: request.identity.type === 'OPEN_HAND'
+      ? request.identity.openingKey : '', openingTransactionId: transactionId, buyIns: buyIns ?? Object.freeze([]) });
   const { identity, expectedLedgerVersion, expectedRootRevision } = request;
   const receipt: FundingReceipt = {
     identity, normalizedRequest, expectedLedgerVersion, expectedRootRevision, transactionId, accounts,
     committedLedgerVersion: ledgerVersion, committedRootRevision: rootRevision,
     entryIds: newEntries.map(({ entryId }) => entryId),
+    ...(buyIns === undefined ? {} : { buyIns }),
     ...(escrow === undefined ? {} : { escrow }),
     ...(zeroAmountRecord === undefined ? {} : { zeroAmountRecord }),
   };
@@ -463,6 +563,7 @@ function createNext(
     receipts: [...original.receipts, receipt],
     transactions: [...original.transactions, transaction],
     idempotency: [...original.idempotency, { key, transactionId, identity, normalizedRequest }],
+    continuations: continuation === undefined ? original.continuations : [...original.continuations, continuation],
   });
   return { next: base.withTransaction(snapshot, transaction), receipt };
 }
