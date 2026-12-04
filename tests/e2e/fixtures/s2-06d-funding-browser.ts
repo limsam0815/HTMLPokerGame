@@ -2,7 +2,7 @@ import { createHandFlowRuntimeHost } from '../../../Src/domain/hand/HandFlowCoor
 import { createChallengeHandLifecycle } from '../../../Src/app/challenge-hand-lifecycle';
 import { createPersistentChallengeFunding, openHandSettledRecovery } from '../../../Src/app/challenge-funding';
 import {
-  FUNDING_DATABASE_NAME, openFundingDatabase, type FundingSettlementProbe, type FundingTransactionRecord,
+  createFundingSettlementProbe, FUNDING_DATABASE_NAME, openFundingDatabase, type FundingSettlementProbe, type FundingTransactionRecord,
 } from '../../../Src/app/funding-indexeddb';
 import type { FundingPublicationRecord } from '../../../Src/app/hand-settled-publication';
 import { createStandardCards } from '../../../Src/domain/cards';
@@ -35,6 +35,11 @@ interface ContinuationFixtureOptions {
   readonly denyContinuation?: 'permit' | 'lock';
   readonly h1RaiseTo_u?: number;
   readonly h2Action?: 'call' | 'fold' | 'none';
+  readonly r03?: boolean;
+  readonly swapH2Contributions?: boolean;
+  readonly bindFault?: 'missing' | 'wrong-hand';
+  readonly publisherBindFault?: boolean;
+  readonly confirmationFault?: 'cross' | 'after-consumption' | 'before-consumption';
 }
 type OutboxRecord = FundingSettlementProbe['outbox'];
 type EvidenceRecord = Omit<FundingSettlementProbe['evidence'], 'evidence'> & { readonly evidence: TerminalFundingEvidence };
@@ -132,6 +137,18 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
   let settlement: Binding | undefined;
   let adapter: object | undefined;
   let identity: Parameters<Binding['bind']>[0] | undefined;
+  let h1Published: Extract<ReturnType<ReceiptPort['read']>, { status: 'PUBLISHED' }> | undefined;
+  let h1Notify: (() => void) | undefined;
+  let h1Identity: Parameters<Binding['bind']>[0] | undefined;
+  let readOriginalPort: ReceiptPort | undefined;
+  let injectedRead: ReturnType<ReceiptPort['read']> | undefined;
+  let allowConfirmation = false;
+  let losePublisherHandoff = false;
+  let publisherHandoffFailures = 0;
+  const confirmationFaults: { sample: string; phase?: string }[] = [];
+  const readySignals: { sessionKey: string; forwarded: boolean }[] = [];
+  type ReadyPlan = Extract<ReturnType<PlanPort['read']>, { status: 'READY' }>['plan'];
+  let swappedPlans: { original: ReadyPlan; supplied: ReadyPlan } | undefined;
 
   const endpoints = seatMap.assignments.map<Endpoint>(({ physicalSeatId: seatId, playerId, kind }) => {
     if (kind === 'human') return { seatId, playerId, kind, endpoint: Object.freeze({}), postHumanDecision(request) {
@@ -240,6 +257,15 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
           return result;
         },
       } : created;
+      if (isContinuation && continuation?.publisherBindFault) {
+        coordinator = { ...coordinator, getTerminalHandoff() {
+          if (losePublisherHandoff) {
+            publisherHandoffFailures += 1;
+            throw new Error('R03 lost the source while constructing the H2 publisher.');
+          }
+          return created.getTerminalHandoff();
+        } };
+      }
       failCAdmission = false;
       return coordinator;
     } },
@@ -252,6 +278,11 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
         if (!settlement) throw new Error('Missing real settlement configuration.');
         const registered = lifecycle.registerChallenge({ ...config, settlement: {
           ...settlement,
+          onPlanReady(hand) {
+            const forwarded = !continuation || continuation.r03 === true || hand.handId === `${challengeId}:hand`;
+            readySignals.push({ sessionKey: hand.sessionKey, forwarded });
+            if (forwarded) settlement!.onPlanReady?.(hand);
+          },
           verifyFunding(receipt) {
             const valid = settlement!.verifyFunding(receipt);
             if (publication || continuation) verifications.push({ kind: 'funding', valid });
@@ -263,9 +294,68 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
             return valid;
           },
           bind(activeIdentity, activePort, notify) {
+            const isH2 = activeIdentity.handId !== `${challengeId}:hand`;
             planPort = activePort;
             identity = activeIdentity;
-            receiptPort = settlement!.bind(activeIdentity, activePort, () => {
+            if (isH2 && continuation?.bindFault === 'missing') return;
+            if (!isH2) {
+              h1Notify = notify;
+              h1Identity = activeIdentity;
+            }
+            const suppliedPort: PlanPort = isH2 && continuation?.swapH2Contributions ? Object.freeze({
+              read() {
+                const state = activePort.read();
+                if (state.status !== 'READY') return state;
+                if (swappedPlans?.original !== state.plan) {
+                  const amounts = new Map(state.plan.contributions.map((row) => [row.playerId, row.handContribution_u]));
+                  const contributions = state.plan.contributions.map((row) => {
+                    const other = row.playerId === 'ai-1' ? 'ai-2' : row.playerId === 'ai-2' ? 'ai-1' : row.playerId;
+                    return Object.freeze({ ...row, handContribution_u: amounts.get(other)! });
+                  });
+                  swappedPlans = { original: state.plan, supplied: Object.freeze({ ...state.plan,
+                    contributions: Object.freeze(contributions) }) };
+                }
+                return { status: 'READY' as const, plan: swappedPlans.supplied };
+              },
+            }) : activePort;
+            const port = settlement!.bind(isH2 && continuation?.bindFault === 'wrong-hand'
+              ? { ...activeIdentity, handId: 'wrong-hand' } : activeIdentity, suppliedPort, () => {
+              const result = port?.read();
+              if (!isH2 && result?.status === 'PUBLISHED') h1Published = result;
+              if (continuation?.r03 && result) {
+                const phase = () => registered.ok ? registered.facade.readStatus()?.phase : undefined;
+                const observation: typeof confirmation[number] = { receipt: result.status, before: phase() };
+                confirmation.push(observation);
+                if (isH2 && result.status === 'PUBLISHED' && !allowConfirmation) {
+                  if (continuation.confirmationFault === 'before-consumption') return;
+                  if (continuation.confirmationFault === 'cross' && h1Published) {
+                    for (const [sample, credentials] of [
+                      ['H1 funding and H2 publication', { ...result, receipt: h1Published.receipt }],
+                      ['H2 funding and H1 publication', { ...result, publication: h1Published.publication }],
+                      ['copied funding', { ...result, receipt: { ...result.receipt } }],
+                      ['copied publication', { ...result, publication: { ...result.publication } }],
+                      ['wrong source', { ...result, receipt: { ...result.receipt, source: h1Published.receipt.source } }],
+                      ['wrong version', { ...result, receipt: { ...result.receipt, committedLedgerVersion: 1 } }],
+                    ] as const) {
+                      injectedRead = credentials;
+                      notify();
+                      confirmationFaults.push({ sample, phase: phase() });
+                    }
+                    injectedRead = undefined;
+                    return;
+                  }
+                }
+                notify();
+                observation.after = phase();
+                if (isH2 && result.status === 'COMMITTED_UNPUBLISHED' && continuation.publisherBindFault) {
+                  losePublisherHandoff = true;
+                }
+                if (isH2 && result.status === 'PUBLISHED' && continuation.confirmationFault === 'after-consumption') {
+                  observation.lost = true;
+                  throw new Error('R03 observer lost the H2 notification after C consumed it.');
+                }
+                return;
+              }
               if (!publication) {
                 notify();
                 return;
@@ -282,7 +372,12 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
                 throw new Error('Test caller lost confirmation after C processed the notification.');
               }
             });
-            return receiptPort;
+            readOriginalPort ??= port;
+            receiptPort = port;
+            if (isH2 && port && continuation?.confirmationFault === 'cross') {
+              return Object.freeze({ read: () => injectedRead ?? port.read() });
+            }
+            return port;
           },
         } });
         if (continuation?.failAt !== 'UNKNOWN' || !registered.ok) return registered;
@@ -324,6 +419,9 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
 
   return {
     funding, wire, confirmation, verifications, failures, continuationDispatches,
+    swappedPlans: () => swappedPlans,
+    publisherHandoffFailures: () => publisherHandoffFailures,
+    restorePublisherHandoff() { losePublisherHandoff = false; },
     open() {
       assembly?.push('requestOpenHand');
       const opened = funding.facade.requestOpenHand();
@@ -389,6 +487,15 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
       }
     },
     readyAgain() { settlement?.onPlanReady?.(identity!); },
+    readySignals, confirmationFaults,
+    enableH2Confirmation() { allowConfirmation = true; },
+    deliverOldHand() {
+      h1Notify?.();
+      if (h1Identity) settlement?.onPlanReady?.(h1Identity);
+      return { oldRead: readOriginalPort?.read().status, current: receiptPort?.read().status,
+        oldFunding: !!h1Published && settlement?.verifyFunding(h1Published.receipt),
+        oldPublication: !!h1Published && settlement?.verifyPublication(h1Published.publication) };
+    },
     ports() {
       const original = planPort?.read();
       const copy = planPort && { ...planPort }.read();
@@ -491,7 +598,7 @@ async function tableFor(vector: Vector, challengeId = `d3-browser-${vector}`, as
   };
 }
 
-function watchWrite(fault: Fault, table: Awaited<ReturnType<typeof tableFor>>, suppressPublication = true) {
+function watchWrite(fault: Fault, table: Awaited<ReturnType<typeof tableFor>>, suppressPublication = true, repeatReady = false) {
   const transaction = IDBDatabase.prototype.transaction;
   const add = IDBObjectStore.prototype.add;
   const complete = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete')!;
@@ -531,7 +638,7 @@ function watchWrite(fault: Fault, table: Awaited<ReturnType<typeof tableFor>>, s
       });
       return opened;
     }
-    if (mode !== 'readwrite') return opened;
+    if (mode !== 'readwrite' || names.length !== stores.length) return opened;
     active = opened;
     attempts.push(mode);
     const close = attempts.length === 1 ? closeWindow! : finishRetry!;
@@ -582,6 +689,11 @@ function watchWrite(fault: Fault, table: Awaited<ReturnType<typeof tableFor>>, s
       observe('request-success', this.name);
       if (!firstWrite) return;
       firstWrite = false;
+      if (repeatReady) {
+        table.readyAgain();
+        table.readyAgain();
+        observe('repeated-ready-in-flight');
+      }
       if (fault === 'abort') {
         this.transaction.abort();
       } else if (fault === 'constraint') {
@@ -1097,7 +1209,7 @@ export async function startContinuationScenario(challengeId: string, failAt: Con
     return {
       hand, previous, beforeReady, beforePublication, beforeConfirmation, settledStatus, archiveBeforeContinuation, locks,
       finalLocks: await readAdmissionLocks(), verifications: table.verifications,
-      publicationTimeline: publication.timeline, beforeRoots, rootsAfterFirst, beforeReplay, afterReplayRoots,
+      publicationTimeline: publication.timeline, readySignals: table.readySignals, beforeRoots, rootsAfterFirst, beforeReplay, afterReplayRoots,
       initialPermit, failurePermit, reentry, replays, originalKeys, stale, ledgerReplay, bypass, frozenReads,
       before: { ledgerVersion: before.ledgerVersion, rootRevision: before.rootRevision,
         accounts: before.accounts, escrow: before.escrows[0],
@@ -1247,5 +1359,295 @@ export async function damagePublicationSource(kind: 'outbox' | 'receipt' | 'data
     });
   } finally {
     database.close();
+  }
+}
+type PredecessorFault = 'missing-initialize' | 'missing-evidence' | 'conflicting-initialize' | 'missing-publication' |
+  'colliding-event' | 'colliding-hand-key' | 'colliding-settlement-key' | 'colliding-funding-link';
+type R03Options = {
+  swapH2Contributions?: boolean;
+  publisherBindFault?: boolean;
+  zeroBuyIn?: boolean;
+  finance?: Fault;
+  publication?: PublicationFault;
+  confirmation?: ContinuationFixtureOptions['confirmationFault'];
+  bind?: ContinuationFixtureOptions['bindFault'];
+  predecessor?: PredecessorFault;
+  damagedComplete?: 'partial' | 'identity' | 'all-private-absent';
+};
+
+async function damagePredecessor(fault: PredecessorFault, h1: ObservedProbe, h2: Parameters<Binding['bind']>[0]) {
+  const db = await databaseConnection();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(allStores, 'readwrite');
+      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => resolve();
+      const shared = h1.transactions.find((row) => row.kind === 'INITIALIZE')!;
+      if (fault === 'missing-initialize') tx.objectStore('fundingTransactions').delete(shared.transactionId);
+      if (fault === 'conflicting-initialize') tx.objectStore('fundingTransactions').put({ ...shared, entries: [] });
+      if (fault === 'missing-evidence') tx.objectStore('settlementEvidence').delete(h1.evidence.fundingTransactionId);
+      if (fault === 'missing-publication') tx.objectStore('handSettledPublications').delete(h1.eventId);
+      if (fault === 'colliding-event') {
+        const eventId = JSON.stringify(['s2-06d-hand-settled-v1', h2.challengeId, h2.sessionKey, h2.handId]);
+        tx.objectStore('settlementOutbox').add({ ...h1.outbox, eventId, fundingTransactionId: 'foreign-transaction' });
+      }
+        const key = JSON.stringify(['SETTLE_HAND', h2.challengeId, h2.sessionKey, h2.handId]);
+        if (fault === 'colliding-hand-key') {
+          tx.objectStore('settlementEvidence').add({ ...h1.evidence, fundingTransactionId: 'foreign-transaction',
+            handKey: JSON.stringify([h2.challengeId, h2.sessionKey, h2.handId]) });
+        }
+        if (fault === 'colliding-settlement-key') {
+          tx.objectStore('fundingTransactions').add({ ...h1.settlementTransaction,
+            transactionId: 'foreign-transaction', idempotencyKey: key });
+        }
+        if (fault === 'colliding-funding-link') {
+          tx.objectStore('settlementOutbox').add({ ...h1.outbox, eventId: 'foreign-event',
+            fundingTransactionId: JSON.stringify(['s2-06d-transaction-v1', key]) });
+        }
+    });
+  } finally { db.close(); }
+}
+
+async function waitForR03(check: () => boolean, description: string, table: Awaited<ReturnType<typeof tableFor>>) {
+  const deadline = performance.now() + 6500;
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error(JSON.stringify({ description, phase: table.funding.facade.readStatus(),
+      terminal: table.funding.readSettlement().status, ports: table.ports(), readySignals: table.readySignals,
+      flow: table.readCoordinatorStatus()?.next, failures: table.failures }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+export async function playR03(challengeId: string, options: R03Options = {}) {
+  const table = await tableFor('continuation', challengeId, undefined, undefined, {
+    swapH2Contributions: options.swapH2Contributions,
+    r03: true, dedicatedWorker: true, targetHands: 4, bindFault: options.bind, confirmationFault: options.confirmation,
+    publisherBindFault: options.publisherBindFault,
+    ...(options.zeroBuyIn ? { stacks: [1, 2], cards: ['2c', 'As', '3c', 'Ah', '2s', '4d', '5d', '7h', '3s', '9s', '6h', 'Jc'] }
+      : { stacks: [100, 1, 2, 2] }),
+  });
+  livePublications.set(challengeId, table);
+  const { funding } = table;
+  const databaseInstanceId = funding.databaseInstanceId;
+  const h1Finance = watchWrite('none', table, false);
+  const h1Publication = watchPublication('none', () => funding.facade.readStatus()?.phase);
+  const hand = table.open();
+  const oldCoordinator = table.readCoordinator();
+  try {
+    if (!options.zeroBuyIn) {
+      await waitForR03(table.hasHumanActionRequest, 'H1 human fold', table);
+      table.act('human', { actionType: 'fold' });
+    }
+    await waitForSettled(table);
+  } finally {
+    h1Publication.restore();
+    h1Finance.restore();
+  }
+  const h1 = h1Finance.readProbe()!;
+  const previous = funding.facade.readStatus()!.expectedPrevious!;
+  const original = { hand, previous, h1, phase: funding.facade.readStatus(), rows: await readRows(),
+    archive: await readAdmissionArchive(h1), confirmation: [...table.confirmation], verifications: [...table.verifications],
+    finance: h1Finance.timeline, publication: h1Publication.timeline };
+  const finance = watchWrite(options.finance ?? 'none', table, false, true);
+  const publication = watchPublication(options.publication ?? 'none', () => funding.facade.readStatus()?.phase);
+  try {
+    const h1Reconcile = funding.reconcileSettlement();
+    const opened = table.continue(previous);
+    const lateH1 = await h1Reconcile;
+    const opening = table.continuationEvidence();
+    const replay = table.continue(previous);
+    const oldPermit = oldCoordinator.lifecycle.requestHandPermit();
+    const old = table.deliverOldHand();
+    const beforeAction = table.readRoots();
+    const locks = await readAdmissionLocks();
+    const proof = { original, databaseInstanceId, opened, replay, oldPermit, old, opening, locks, beforeAction,
+      readySignals: table.readySignals, dispatched: table.continuationDispatches, lateH1: lateH1.status,
+      finance: finance.timeline, publication: publication.timeline, confirmation: table.confirmation,
+      faults: table.confirmationFaults, browser: navigator.userAgent };
+    if (!opened.ok) {
+      const saved = opening.opening;
+      return { ...proof, phase: funding.facade.readStatus(), rows: await readRows(),
+        originalOpen: saved && funding.readCommittedContinuation(saved.openingKey, saved.fundingReceipt.escrow.sessionKey),
+        wrongOpen: saved && funding.readCommittedContinuation(saved.openingKey, hand.sessionKey) };
+    }
+    if (options.predecessor) await damagePredecessor(options.predecessor, h1, opened.identity);
+    const beforeWrite = options.zeroBuyIn ? original.rows : await readRows();
+    if (!options.zeroBuyIn) {
+      await waitForR03(table.hasHumanActionRequest, 'H2 human raise', table);
+      table.act('human', { actionType: 'raise', targetTo_u: 40 });
+    }
+    if (options.swapH2Contributions) {
+      await waitForR03(() => funding.readSettlement().status === 'STALE_SOURCE', 'wrong H2 contributions rejected', table);
+      return { ...proof, beforeWrite, swapped: table.swappedPlans()!, mirror: funding.readSettlement().status,
+        roots: table.readRoots(), phase: funding.facade.readStatus(), rows: await readRows() };
+    }
+    if (options.predecessor) {
+      await waitForR03(() => funding.readSettlement().status === 'UNAVAILABLE', 'damaged predecessor refused', table);
+      const queried = await funding.reconcileSettlement();
+      table.readyAgain();
+      return { ...proof, beforeWrite, queried: queried.status, phase: funding.facade.readStatus(), rows: await readRows() };
+    }
+    await waitForR03(() => finance.timeline.some(({ event }) => event === 'abort' || event === 'complete'), 'H2 native finance', table);
+    const captured = finance.readProbe()!;
+    const h2 = createFundingSettlementProbe(databaseInstanceId, captured.evidence.evidence) as ObservedProbe;
+    let interrupted;
+    if (options.finance === 'abort' || options.finance === 'drop-complete') {
+      const aborted = options.finance === 'abort';
+      if (aborted) await waitForR03(() => finance.timeline.some(({ event }) => event === 'same-connection-readonly-complete'), 'original abort proof', table);
+      if (options.damagedComplete === 'all-private-absent') {
+        const db = await databaseConnection();
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(['fundingTransactions', 'settlementEvidence', 'settlementOutbox'], 'readwrite');
+            tx.onabort = () => reject(tx.error);
+            tx.oncomplete = () => resolve();
+            for (const row of [...h2.transactions, h2.settlementTransaction]) {
+              if (row.kind !== 'INITIALIZE') tx.objectStore('fundingTransactions').delete(row.transactionId);
+            }
+            tx.objectStore('settlementEvidence').delete(h2.evidence.fundingTransactionId);
+            tx.objectStore('settlementOutbox').delete(h2.eventId);
+          });
+        } finally { db.close(); }
+      } else if (options.damagedComplete) await mutateDatabase(options.damagedComplete, h2);
+      const atInterruption = table.readRoots();
+      const verification = await verifyProbe(h2);
+      const reconciled = await funding.reconcileSettlement();
+      interrupted = { atInterruption, rows: await readRows(), verification, phase: funding.facade.readStatus(),
+        mirror: reconciled.status, archive: await readAdmissionArchive(h2), wrongInstance: await verifyProbe({ ...h2, databaseInstanceId: 'wrong-db' }) };
+      if (options.damagedComplete) {
+        table.readyAgain();
+        return { ...proof, beforeWrite, h2, interrupted, phase: funding.facade.readStatus(), rows: await readRows() };
+      }
+      if (aborted) table.readyAgain();
+    }
+    let publisherFailure;
+    if (options.publisherBindFault) {
+      await waitForR03(() => table.publisherHandoffFailures() > 0, 'failed H2 publisher binding', table);
+      publisherFailure = { roots: table.readRoots(), phase: funding.facade.readStatus(), rows: await readRows(),
+        writes: publication.timeline.filter(({ event }) => event === 'readwrite').length };
+      table.restorePublisherHandoff();
+      await funding.reconcilePublication();
+    }
+    await waitForR03(() => publication.timeline.some(({ event }) => ['abort', 'complete', 'blocked-before-write'].includes(event)), 'H2 native publication', table);
+    const committed = await readRows();
+    const phase = funding.facade.readStatus();
+    const roots = table.readRoots();
+    const archive = await readAdmissionArchive(h2);
+    const wrongArchive = await readAdmissionArchive({ ...h2, handKey: h1.handKey });
+    const count = { rng: table.consumedRandomValues(), dispatch: table.continuationDispatches.length, roots };
+    const h3 = phase?.phase === 'SETTLED' ? table.continue(phase.expectedPrevious) : undefined;
+    const h1Replay = table.continue(previous);
+    const after = table.readRoots();
+    return { ...proof, h2, beforeWrite, interrupted, publisherFailure, phase, rows: committed, archive, wrongArchive,
+      h3, h1Replay, count, after: { rng: table.consumedRandomValues(), dispatch: table.continuationDispatches.length,
+        roots: after, rows: await readRows() }, verifications: table.verifications, wire: table.wire };
+  } finally {
+    publication.restore();
+    finance.restore();
+  }
+}
+
+export async function confirmR03(challengeId: string) {
+  const table = livePublications.get(challengeId)!;
+  table.enableH2Confirmation();
+  const results = await Promise.all([table.funding.reconcilePublication(), table.funding.reconcilePublication()]);
+  return { results, phase: table.funding.facade.readStatus(), old: table.deliverOldHand(), rows: await readRows(),
+    confirmation: table.confirmation, verifications: table.verifications };
+}
+
+export async function readR03History(databaseInstanceId: string) {
+  const db = await openFundingDatabase({ purpose: 'RECOVER', expectedDatabaseInstanceId: databaseInstanceId });
+  try {
+    const discovery = await db.discoverPublications();
+    if (discovery.status !== 'AVAILABLE') throw new Error(discovery.status);
+    const details = [];
+    for (const { evidence } of discovery.sources) {
+      const probe = createFundingSettlementProbe(databaseInstanceId, evidence);
+      details.push({ probe, verification: await db.verifySettlement(probe), native: await readAdmissionArchive(probe),
+        publication: await readNativePublication(probe), handle: await recoverPublication(databaseInstanceId, probe.eventId, 'read') });
+    }
+    return { details, rows: await readRows(), activeChallenges: livePublications.size, locks: await readAdmissionLocks() };
+  } finally { db.close(); }
+}
+
+
+export async function reverseR03Ordinals(h1: ObservedProbe, h2: ObservedProbe) {
+  const db = await databaseConnection();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('handSettledPublications', 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      const log = tx.objectStore('handSettledPublications');
+      const first = log.get(h1.eventId) as IDBRequest<FundingPublicationRecord>;
+      const second = log.get(h2.eventId) as IDBRequest<FundingPublicationRecord>;
+      second.onsuccess = () => {
+        log.delete(h1.eventId);
+        log.delete(h2.eventId);
+        log.add({ ...first.result, publicationOrdinal: second.result.publicationOrdinal });
+        log.add({ ...second.result, publicationOrdinal: first.result.publicationOrdinal });
+      };
+    });
+  } finally { db.close(); }
+  const damaged = await readRows();
+  const verification = await verifyProbe(h2);
+  const recovery = await recoverPublication(h2.databaseInstanceId, h2.eventId, 'publish');
+  return { damaged, verification, recovery, after: await readRows() };
+}
+
+export async function loseR03LiveLock(challengeId: string) {
+  const table = await tableFor('continuation', challengeId, undefined, undefined,
+    { r03: true, dedicatedWorker: true, targetHands: 4, stacks: [100, 1, 2, 2] });
+  const { funding } = table;
+  const { databaseInstanceId } = funding;
+  const history = await openHandSettledRecovery(databaseInstanceId);
+  const h1 = table.open();
+  const first = table.readCoordinator();
+  try {
+    await waitForR03(table.hasHumanActionRequest, 'H1 decision', table);
+    table.act('human', { actionType: 'fold' });
+    await waitForSettled(table);
+    const previous = funding.facade.readStatus()!.expectedPrevious!;
+    const discovery = await history.discover();
+    if (discovery.status !== 'AVAILABLE' || discovery.events.length !== 1) throw new Error('Missing original H1 handle.');
+    const [handle] = discovery.events;
+    const beforeRows = await readRows();
+    const oldCursor = first.getStatus().cursor;
+    const priorEpoch = first.lifecycle.requestHandPermit();
+    const opened = table.continue(previous);
+    if (!opened.ok) throw new Error(opened.code);
+    await waitForR03(table.hasHumanActionRequest, 'H2 pending decision', table);
+    const before = { roots: table.readRoots(), phase: funding.facade.readStatus(), ports: table.ports(),
+      locks: await readAdmissionLocks(), h2Epoch: table.readCoordinator().lifecycle.requestHandPermit() };
+    const lockName = JSON.stringify(['s2-06d-v1', 'challenge-lock', databaseInstanceId, challengeId]);
+    await (window as typeof window & { transferR03ChallengeLock(name: string): Promise<void> }).transferR03ChallengeLock(lockName);
+    await waitForR03(() => funding.facade.readStatus()?.phase === 'FROZEN', 'original ownership revoked', table);
+    const finance = watchWrite('none', table, false);
+    const publication = watchPublication('none');
+    try {
+      const old = table.deliverOldHand();
+      const staleAction = first.advance(oldCursor);
+      let actionError;
+      try { table.act('human', { actionType: 'fold' }); } catch (error) { actionError = String(error); }
+      table.readyAgain();
+      const reconciled = await funding.reconcileSettlement();
+      const publish = await funding.reconcilePublication();
+      const historical = await handle.read();
+      const replay = await handle.publish();
+      const h2EventId = JSON.stringify(['s2-06d-hand-settled-v1', challengeId, opened.identity.sessionKey, opened.identity.handId]);
+      const misuse = await Reflect.apply(handle.publish, handle, [h2EventId]);
+      const fresh = await history.discover();
+      return { h1, opened, databaseInstanceId, before, beforeRows, old, staleAction, actionError, priorEpoch,
+        oldEpoch: first.lifecycle.requestHandPermit(), h2Epoch: table.readCoordinator().lifecycle.requestHandPermit(),
+        reconciled: reconciled.status, publish, historical, replay, misuse, fresh,
+        roots: table.readRoots(), phase: funding.facade.readStatus(), locks: await readAdmissionLocks(),
+        rows: await readRows(), finance: finance.timeline, publication: publication.timeline };
+    } finally {
+      publication.restore();
+      finance.restore();
+    }
+  } finally {
+    await history.close();
+    await table.close();
   }
 }

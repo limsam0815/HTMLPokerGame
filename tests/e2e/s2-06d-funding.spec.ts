@@ -1339,3 +1339,480 @@ for (const action of ['call', 'fold', 'none'] as const) {
     await info.attach('d2-04-edge-refresh-archive', { contentType: 'application/json', body: JSON.stringify(rows, null, 2) });
   });
 }
+type R03Options = NonNullable<Parameters<typeof FundingBrowser.playR03>[1]>;
+
+async function r03(page: Page, info: TestInfo, id: string, options: R03Options = {}) {
+  const browser = await publicationFixture(page);
+  const data = await browser.evaluate((fixture, input) => fixture.playR03(input.id, input.options), { id, options });
+  await info.attach('r03-native-edge', { contentType: 'application/json',
+    body: JSON.stringify({ version: page.context().browser()?.version(), workers: page.workers().map((w) => w.url()), data }) });
+  expect(data.original.phase).toMatchObject({ phase: 'SETTLED', matchOutcome: 'MATCH_CONTINUES' });
+  expectOriginalPublication(data.original.rows, data.original.h1);
+  expect(data.original.verifications).toContainEqual({ kind: 'funding', valid: true });
+  expect(data.original.verifications).toContainEqual({ kind: 'publication', valid: true });
+  expect(data.original.archive.transactions.every(({ primary, idempotency }) => primary && idempotency)).toBe(true);
+  expectLocks(data.locks, data.databaseInstanceId, [id]);
+  return { browser, data };
+}
+
+async function completedR03(page: Page, info: TestInfo, id: string, options: R03Options = {}) {
+  const { data, browser } = await r03(page, info, id, options);
+  if (!data.opened.ok || !('count' in data)) throw new Error('H2 did not complete the requested scenario.');
+  const { original, h2, rows, beforeWrite, opened, archive } = data;
+  const h1 = original.h1;
+  expect(data.replay).toEqual(opened);
+  expect(data.oldPermit).toBeUndefined();
+  expect(data.old).toMatchObject({ oldFunding: false, oldPublication: false });
+  expect(data.opening.opening).toMatchObject({ openingKey: JSON.stringify(['s2-06d-continuation-v1', id, h1.eventId]),
+    handId: JSON.stringify(['s2-06d-hand-v1', id, h1.eventId]), handBoundaryRef: { ...original.hand,
+      fundingTransactionId: h1.evidence.fundingTransactionId, handSettledEventId: h1.eventId } });
+  expect(h2.sessionKey).not.toBe(h1.sessionKey);
+  expect(h2.handKey).toBe(JSON.stringify([id, opened.identity.sessionKey, opened.identity.handId]));
+  expect(h2.idempotencyKey).toBe(JSON.stringify(['SETTLE_HAND', id, h2.sessionKey, h2.handId]));
+  expect(h2.eventId).toBe(JSON.stringify(['s2-06d-hand-settled-v1', id, h2.sessionKey, h2.handId]));
+  expect(beforeWrite.settlementEvidence).toEqual(original.rows.settlementEvidence);
+  for (const store of ['fundingTransactions', 'settlementEvidence', 'settlementOutbox', 'handSettledPublications'] as const) {
+    expect(rows[store]).toEqual(expect.arrayContaining(original.rows[store]));
+  }
+  expect(rows.fundingTransactions.filter(({ kind }) => kind === 'INITIALIZE')).toHaveLength(1);
+  expect(rows.settlementOutbox).toHaveLength(2);
+  expect(rows.settlementEvidence).toHaveLength(2);
+  expect(rows.fundingTransactions).toHaveLength(original.rows.fundingTransactions.length + h2.transactions.length);
+  expect(h2.transactions.filter(({ kind }) => kind !== 'INITIALIZE').every((row) =>
+    row.handId === h2.handId && row.sessionKey === h2.sessionKey)).toBe(true);
+  expect(archive.transactions.map(({ primary }) => primary)).toEqual([...h2.transactions, h2.settlementTransaction]);
+  expect(archive.transactions.map(({ idempotency }) => idempotency)).toEqual([...h2.transactions, h2.settlementTransaction]);
+  expect(archive.evidence.primary).toEqual(archive.evidence.hand);
+  expect(archive.outbox.primary).toEqual(archive.outbox.transaction);
+  expect(data.wrongArchive.evidence.hand).toEqual(h1.evidence);
+  expect(data.wrongArchive.evidence.primary).toEqual(h2.evidence);
+  const evidence = h2.evidence.evidence;
+  const prior = h1.evidence.evidence.settlementReceipt;
+  expect(evidence.openingReceipt.expectedLedgerVersion).toBe(prior.committedLedgerVersion);
+  expect(evidence.openingReceipt.expectedRootRevision).toBe(prior.committedRootRevision);
+  const entries = evidence.entries;
+  for (const end of evidence.settlementReceipt.accounts) {
+    const start = prior.accounts.find(({ playerId }) => playerId === end.playerId)!;
+    const personal = entries.filter((entry) => entry.playerId === end.playerId);
+    const sum = (type: typeof entries[number]['type']) => personal.filter((entry) => entry.type === type)
+      .reduce((total, entry) => total + entry.amount_u, 0);
+    const paid = sum('BLIND') + sum('ACTION');
+    expect(paid).toBe(evidence.escrowBefore.paidByPlayer_u.find(({ playerId }) => playerId === end.playerId)?.amount_u);
+    expect(end.available_u).toBe(start.available_u + sum('BUY_IN') - paid + sum('PAYOUT') + sum('REFUND'));
+    expect(end.totalInjected_u).toBe(start.totalInjected_u + sum('BUY_IN'));
+    expect(end.buyInCount).toBe(start.buyInCount + Number(sum('BUY_IN') > 0));
+  }
+  expect(evidence.settlementReceipt.escrow).toMatchObject({ status: 'SETTLED', held_u: 0 });
+  expect(data.finance.filter(({ event }) => event === 'complete')).toHaveLength(1);
+  expect(data.publication.find(({ event }) => ['readwrite', 'blocked-before-write'].includes(event))?.phase).toBe('READY');
+  return { browser, data, h1, h2, rows, count: data.count, after: data.after };
+}
+
+for (const zeroBuyIn of [false, true]) {
+  test(`R03 A1-A5 B1 B5 E1 publishes both hands with ${zeroBuyIn ? 'zero' : 'multiple'} AI buy-ins`, async ({ page }, info) => {
+    const id = 'r03-baseline-' + zeroBuyIn;
+    const { data, h1, h2, rows, count, after } = await completedR03(page, info, id, { zeroBuyIn });
+    expect(data.phase?.phase).toBe('SETTLED');
+    expect(data.wire.some(({ direction }) => direction === 'reply') || zeroBuyIn).toBe(true);
+    expect(h2.evidence.evidence.openingReceipt.buyIns.length).toBe(zeroBuyIn ? 0 : 2);
+    if (!zeroBuyIn) {
+      expect(h2.evidence.evidence.plan.pots.length).toBeGreaterThan(1);
+      expect(h2.evidence.evidence.plan.refunds[0].amount_u).toBeGreaterThan(0);
+      expect(data.phase?.matchOutcome).toBe('MATCH_CONTINUES');
+      expect(data.h3).toEqual({ ok: false, code: 'CONTINUATION_NOT_ALLOWED' });
+      expect(data.h1Replay).toEqual(data.opened);
+      expect(after).toEqual({ ...count, rows });
+    }
+    expectOriginalPublication(rows, h2, 2);
+    expect(data.confirmation).toContainEqual({ receipt: 'PUBLISHED', before: 'READY', after: 'SETTLED' });
+    await page.reload();
+    const fresh = await publicationFixture(page, false);
+    const history = await fresh.evaluate((f, db) => f.readR03History(db), data.databaseInstanceId);
+    expect(history.rows).toEqual(rows);
+    expect(history.activeChallenges).toBe(0);
+    expect(page.workers()).toEqual([]);
+    expect(history.details).toHaveLength(2);
+    for (const probe of [h1, h2]) {
+      const detail = history.details.find(({ probe: candidate }) => candidate.eventId === probe.eventId)!;
+      expect(detail.probe).toEqual(probe);
+      expect(detail.verification.status).toBe('COMMITTED');
+      expect(detail.publication.event).toEqual(detail.publication.ordinal);
+      expect(detail.handle.result?.status).toBe('PUBLISHED');
+    }
+    await attachPublication(info, page, history);
+  });
+}
+
+for (const finance of ['abort', 'drop-complete'] as const) {
+  test(`R03 C1 C2 C6 distinguishes H2 finance ${finance} and projects once`, async ({ page }, info) => {
+    const { data, h2 } = await completedR03(page, info, 'r03-' + finance, { finance });
+    expect(data.interrupted!.atInterruption.funding.escrows[0].status).toBe('OPEN');
+    if (finance === 'abort') {
+      expect(data.interrupted!.rows).toEqual(data.original.rows);
+      expect(data.interrupted!.mirror).toBe('PENDING');
+      const absent = data.interrupted!.archive;
+      const shared = data.original.h1.transactions.find(({ kind }) => kind === 'INITIALIZE')!;
+      expect(absent.transactions.filter(({ primary, idempotency }) => primary || idempotency))
+        .toEqual([{ primary: shared, idempotency: shared }]);
+      for (const missing of [absent.evidence.primary, absent.evidence.hand, absent.outbox.primary, absent.outbox.transaction]) {
+        expect(missing).toBeUndefined();
+      }
+      expect(data.interrupted!.verification.status).toBe('UNKNOWN'); // Independent reader has no live attempt.
+      expect(data.finance.map(({ event }) => event)).toEqual(expect.arrayContaining(['request-success', 'abort', 'same-connection-readonly-complete']));
+    } else {
+      expect(data.interrupted!.verification.status).toBe('COMMITTED');
+      expect(data.interrupted!.mirror).toBe('COMMITTED_UNPUBLISHED');
+      expect(data.finance.map(({ event }) => event)).toContain('dropped-complete-handler');
+    }
+    expect(data.interrupted!.wrongInstance.status).toBe('UNAVAILABLE');
+    expect(data.finance.filter(({ event }) => event === 'readwrite')).toHaveLength(finance === 'abort' ? 2 : 1);
+    expect(data.finance.map(({ event }) => event)).toContain('repeated-ready-in-flight');
+    expect(data.phase?.phase).toBe('SETTLED');
+    expect(data.rows.settlementEvidence.filter((row) => row.handKey === h2.handKey)).toHaveLength(1);
+  });
+}
+
+for (const damagedComplete of ['partial', 'identity', 'all-private-absent'] as const) {
+  test(`R03 C2 C10 freezes H2 on lost complete with ${damagedComplete}`, async ({ page }, info) => {
+    const { data } = await r03(page, info, 'r03-damage-' + damagedComplete, { finance: 'drop-complete', damagedComplete });
+    if (!('interrupted' in data)) throw new Error('Missing native interruption.');
+    expect(data.interrupted?.verification.status).toBe(damagedComplete === 'identity' ? 'UNAVAILABLE' : 'UNKNOWN');
+    if (damagedComplete === 'all-private-absent') expect(data.rows).toEqual(data.original.rows);
+    expect(data.interrupted?.mirror).toBe('UNAVAILABLE');
+    expect(data.phase?.phase).toBe('READY');
+    expect(data.rows).toEqual(data.interrupted?.rows);
+    expect(data.finance.filter(({ event }) => event === 'readwrite')).toHaveLength(1);
+  });
+}
+
+for (const predecessor of ['missing-initialize', 'missing-evidence', 'conflicting-initialize', 'missing-publication',
+  'colliding-event', 'colliding-hand-key', 'colliding-settlement-key', 'colliding-funding-link'] as const) {
+  test(`R03 C7 refuses H2 over ${predecessor}`, async ({ page }, info) => {
+    const { data } = await r03(page, info, 'r03-' + predecessor, { predecessor });
+    if (!('queried' in data)) throw new Error('Missing predecessor refusal.');
+    expect(data.queried).toBe('UNAVAILABLE');
+    expect(data.rows).toEqual(data.beforeWrite);
+    expect(data.phase?.phase).toBe('READY');
+    expect(data.finance.filter(({ event }) => event === 'add')).toEqual([]);
+  });
+}
+
+for (const bind of ['missing', 'wrong-hand'] as const) {
+  test(`R03 C9 freezes committed three-root opening on ${bind} H2 terminal port`, async ({ page }, info) => {
+    const { data } = await r03(page, info, 'r03-bind-' + bind, { bind });
+    if (!('originalOpen' in data)) throw new Error('Missing frozen opening.');
+    expect(data.phase?.phase).toBe('FROZEN');
+    expect(data.rows).toEqual(data.original.rows);
+    expect(data.originalOpen).toBeDefined();
+    expect(data.wrongOpen).toBeUndefined();
+    expect(data.finance).toEqual([]);
+    expect(data.dispatched.some(({ sessionKey }) => sessionKey === data.opening.opening!.fundingReceipt.escrow.sessionKey)).toBe(false);
+  });
+}
+
+for (const confirmation of ['cross', 'before-consumption', 'after-consumption'] as const) {
+  test(`R03 C4 C5 isolates H2 notification ${confirmation}`, async ({ page }, info) => {
+    const id = 'r03-notify-' + confirmation;
+    const { browser, data, h2, rows } = await completedR03(page, info, id, { confirmation });
+    expectOriginalPublication(rows, h2, 2);
+    expect(data.phase?.phase).toBe(confirmation === 'after-consumption' ? 'SETTLED' : 'READY');
+    if (confirmation === 'cross') {
+      expect(data.faults).toHaveLength(6);
+      expect(data.faults.every(({ phase }) => phase === 'READY')).toBe(true);
+      const accepted = await browser.evaluate((f, id) => f.confirmR03(id), id);
+      expect(accepted.phase?.phase).toBe('SETTLED');
+      expect(accepted.results[0]).toEqual(accepted.results[1]);
+      expect(accepted.rows).toEqual(rows);
+      await attachPublication(info, page, accepted);
+    }
+    await page.reload();
+    const refreshed = await publicationFixture(page, false);
+    const history = await refreshed.evaluate((f, db) => f.readR03History(db), data.databaseInstanceId);
+    expect(history.rows).toEqual(rows);
+    expect(history.activeChallenges).toBe(0);
+    expect(history.locks.held).toEqual([]);
+    expect(page.workers()).toEqual([]);
+    await attachPublication(info, page, history);
+  });
+}
+
+for (const publication of ['before-write', 'abort', 'drop-complete'] as const) {
+  test(`R03 B3 B4 C3 recovers H2 publication ${publication}`, async ({ page, context }, info) => {
+    const { browser, data, rows, h2 } = await completedR03(page, info, 'r03-publish-' + publication, { publication });
+    expect(data.phase?.phase).toBe('READY');
+    const peer = await context.newPage();
+    const second = await publicationFixture(peer);
+    const whileOwned = await recover(second, h2, 'publish');
+    if (publication !== 'drop-complete') {
+      expect(rows.handSettledPublications).toEqual(data.original.rows.handSettledPublications);
+      expect(rows.meta).toEqual(data.original.rows.meta);
+      expect(whileOwned.result?.status).not.toBe('PUBLISHED');
+    } else {
+      expectOriginalPublication(rows, h2, 2);
+      const active = await browser.evaluate((f, id) => f.confirmR03(id), h2.challengeId);
+      expect(active.phase?.phase).toBe('SETTLED');
+      expect(active.rows).toEqual(rows);
+    }
+    await page.reload();
+    const fresh = await publicationFixture(page, false);
+    const history = await fresh.evaluate((f, db) => f.readR03History(db), data.databaseInstanceId);
+    expect(history.details).toHaveLength(2);
+    const attempts = await Promise.all([recover(fresh, h2, 'publish'), recover(second, h2, 'publish')]);
+    const repeated = await recover(fresh, h2, 'publish');
+    const final = await fresh.evaluate((f) => f.readRows());
+    expectFinancePreserved(rows, final);
+    expectOriginalPublication(final, h2, 2);
+    expect(repeated.result?.status).toBe('PUBLISHED');
+    expect(final.handSettledPublications).toHaveLength(2);
+    expect(final.meta).toMatchObject([{ nextPublicationOrdinal: 3 }]);
+    await attachPublication(info, page, { history, attempts, repeated, final });
+  });
+}
+
+for (const fault of ['none', 'abort'] as const) {
+  test(`R03 B2 races H2 publication with a separate challenge (${fault})`, async ({ page, context }, info) => {
+    const { browser, data, h1, h2 } = await completedR03(page, info, 'r03-global-z', { publication: 'before-write' });
+    const siblingPage = await context.newPage();
+    const sibling = await publicationFixture(siblingPage);
+    const other = await startPublication(sibling, 'r03-global-a', 'before-write', true);
+    expect(other.probe.databaseInstanceId).toBe(data.databaseInstanceId);
+    expect(other.rows.handSettledPublications).toEqual(data.original.rows.handSettledPublications);
+    expectLocks(other.locks, data.databaseInstanceId, [h2.challengeId, other.probe.challengeId]);
+    await Promise.all([closeLive(browser, h2.challengeId), closeLive(sibling, other.probe.challengeId)]);
+
+    let release!: () => void;
+    const bothLocked = new Promise<void>((resolve) => { release = resolve; });
+    let acquired = 0;
+    const barrier = () => {
+      if (++acquired === 2) release();
+      return bothLocked;
+    };
+    await Promise.all([page.exposeFunction('waitForD4ConcurrentLease', barrier),
+      siblingPage.exposeFunction('waitForD4ConcurrentLease', barrier)]);
+    const race = await Promise.all([recover(browser, h2, 'publish', fault, true),
+      recover(sibling, other.probe, 'publish', 'none', true)]);
+    for (const contender of race) {
+      const simultaneous = contender.locks.find(({ event }) => event === 'released-by-test-barrier');
+      expectLocks(simultaneous!.held!, data.databaseInstanceId, [h2.challengeId, other.probe.challengeId]);
+      expect(contender.timeline.map(({ event }) => event)).toContain('publication-add-success');
+    }
+    expect(race[1].result?.status).toBe('PUBLISHED');
+    const intermediate = await sibling.evaluate((fixture) => fixture.readRows());
+    expectFinancePreserved(other.rows, intermediate);
+    expect(expectOriginalPublication(intermediate, h1, 1)).toEqual(data.original.rows.handSettledPublications[0]);
+    if (fault === 'abort') {
+      expect(race[0].timeline.map(({ event }) => event)).toContain('abort');
+      expect(race[0].result?.status).toBe('COMMITTED_UNPUBLISHED');
+      expect(intermediate.handSettledPublications).toHaveLength(2);
+      expectOriginalPublication(intermediate, other.probe, 2);
+      expect(intermediate.meta).toMatchObject([{ nextPublicationOrdinal: 3 }]);
+    } else {
+      expect(race[0].result?.status).toBe('PUBLISHED');
+      expect(intermediate.handSettledPublications).toHaveLength(3);
+    }
+    const retry = await recover(browser, h2, 'publish');
+    expect(retry.result?.status).toBe('PUBLISHED');
+    const final = await sibling.evaluate((fixture) => fixture.readRows());
+    expectFinancePreserved(other.rows, final);
+    const rows = final.handSettledPublications as { publicationOrdinal: number; eventId: string }[];
+    expect(rows.map((row) => row.publicationOrdinal).sort()).toEqual([1, 2, 3]);
+    expectOriginalPublication(final, h1, 1);
+    for (const probe of [h2, other.probe]) {
+      expectOriginalPublication(final, probe, rows.find((row) => row.eventId === probe.eventId)!.publicationOrdinal);
+    }
+    if (fault === 'abort') expectOriginalPublication(final, h2, 3);
+    else expect(final).toEqual(intermediate);
+    expect(final.meta).toMatchObject([{ nextPublicationOrdinal: 4 }]);
+    await attachPublication(info, page, { other, race, intermediate, retry, final });
+  });
+}
+
+test('R03 C5 C10 keeps the accepted H2 after subsequent publication corruption', async ({ page }, info) => {
+  const { browser, data, rows, h1, h2 } = await completedR03(page, info, 'r03-damaged-published-h2');
+  expect(data.phase?.phase).toBe('SETTLED');
+  expectOriginalPublication(rows, h2, 2);
+  await browser.evaluate((fixture, probe) => fixture.damagePublicationSource('event', JSON.parse(probe)), JSON.stringify(h2));
+  const damaged = await browser.evaluate((fixture) => fixture.readRows());
+  const retry = await retryLive(browser, h2.challengeId);
+  expect(retry.results.map(({ status }) => status)).toEqual(['UNKNOWN', 'UNKNOWN']);
+  expect(retry.state.ports.receipt).toBe('UNAVAILABLE');
+  expect(retry.state.cStatus?.phase).toBe('SETTLED');
+  expect(retry.state.continuation.ok).toBe(false);
+  expect(retry.rows).toEqual(damaged);
+  expectFinancePreserved(rows, retry.rows);
+  expect(expectOriginalPublication(retry.rows, h1, 1)).toEqual(data.original.rows.handSettledPublications[0]);
+  expect(retry.timeline.map(({ event }) => event)).not.toContain('readwrite');
+  await attachPublication(info, page, { damaged, retry });
+});
+
+test('R03 C9 retries the H2 publisher binding after a temporary source failure', async ({ page }, info) => {
+  const { data, h2, rows } = await completedR03(page, info, 'r03-publisher-binding', { publisherBindFault: true });
+  const failed = data.publisherFailure!;
+  expect(failed.phase?.phase).toBe('READY');
+  expect(failed.roots.funding.escrows).toMatchObject([{ status: 'SETTLED', held_u: 0, handId: h2.handId }]);
+  expect(failed.rows.handSettledPublications).toEqual(data.original.rows.handSettledPublications);
+  expect(failed.writes).toBe(0);
+  expectFinancePreserved(failed.rows, rows);
+  expect(data.phase?.phase).toBe('SETTLED');
+  expectOriginalPublication(rows, h2, 2);
+  expect(data.after.roots.funding).toEqual(failed.roots.funding);
+});
+
+test('R03 A5 pays the predetermined H2 refund, main pot and both side pots to their owners', async ({ page }, info) => {
+  const { h1, h2 } = await completedR03(page, info, 'r03-a5-known-payouts');
+  const evidence = h2.evidence.evidence;
+  const byPlayer = (rows: readonly { playerId: string; available_u: number }[]) =>
+    Object.fromEntries(rows.map((row) => [row.playerId, row.available_u]));
+  expect(byPlayer(h1.evidence.evidence.settlementReceipt.accounts)).toEqual({ human: 100, 'ai-1': 0, 'ai-2': 5, 'ai-3': 0 });
+  expect(evidence.openingReceipt.buyIns.map((row) => [row.aiId, row.amount_u])).toEqual([['ai-1', 1], ['ai-3', 2]]);
+  expect(Object.fromEntries(evidence.openingReceipt.escrow.players.map((p) => [p.playerId, p.initial_u])))
+    .toEqual({ human: 100, 'ai-1': 1, 'ai-2': 5, 'ai-3': 2 });
+  expect(evidence.entries.filter((e) => e.type === 'BLIND').map((e) => [e.blind, e.playerId, e.amount_u]))
+    .toEqual([['SB', 'ai-1', 1], ['BB', 'ai-2', 2]]);
+  expect(evidence.escrowBefore.held_u).toBe(48);
+  expect(Object.fromEntries(evidence.escrowBefore.paidByPlayer_u.map((p) => [p.playerId, p.amount_u])))
+    .toEqual({ human: 40, 'ai-1': 1, 'ai-2': 5, 'ai-3': 2 });
+  expect(byPlayer(evidence.accountsBefore)).toEqual({ human: 60, 'ai-1': 0, 'ai-2': 0, 'ai-3': 0 });
+  expect(evidence.plan.refunds).toEqual([{ playerId: 'human', amount_u: 35, fromThreshold_u: 5, throughThreshold_u: 40 }]);
+  expect(evidence.plan.pots.map((p) => [p.potIndex, p.amount_u, p.eligiblePlayerIds, p.winnerIds, p.payouts])).toEqual([
+    [0, 4, ['ai-3', 'ai-1', 'ai-2', 'human'], ['ai-3'], [{ playerId: 'ai-3', amount_u: 4 }]],
+    [1, 3, ['ai-3', 'ai-2', 'human'], ['ai-3'], [{ playerId: 'ai-3', amount_u: 3 }]],
+    [2, 6, ['ai-2', 'human'], ['human'], [{ playerId: 'human', amount_u: 6 }]],
+  ]);
+  expect(evidence.entries.filter((e) => e.type === 'REFUND' || e.type === 'PAYOUT')
+    .map((e) => [e.type, e.playerId, e.amount_u])).toEqual([
+    ['REFUND', 'human', 35], ['PAYOUT', 'ai-3', 4], ['PAYOUT', 'ai-3', 3], ['PAYOUT', 'human', 6],
+  ]);
+  expect(evidence.settlementReceipt.escrow.held_u).toBe(0);
+  expect(byPlayer(evidence.settlementReceipt.accounts)).toEqual({ human: 101, 'ai-1': 0, 'ai-2': 0, 'ai-3': 7 });
+});
+
+test('R03 A5 refuses an H2 plan swapping two player contributions at the same 48u total', async ({ page }, info) => {
+  const { data } = await r03(page, info, 'r03-a5-swapped-contributions', { swapH2Contributions: true });
+  if (!('swapped' in data)) throw new Error('H2 never supplied the wrong plan.');
+  const { original, supplied } = data.swapped;
+  const amounts = (rows: typeof original.contributions) => Object.fromEntries(rows.map((r) => [r.playerId, r.handContribution_u]));
+  expect(amounts(original.contributions)).toEqual({ human: 40, 'ai-1': 1, 'ai-2': 5, 'ai-3': 2 });
+  expect(amounts(supplied.contributions)).toEqual({ human: 40, 'ai-1': 5, 'ai-2': 1, 'ai-3': 2 });
+  for (const plan of [original, supplied]) expect(plan.contributions.reduce((sum, p) => sum + p.handContribution_u, 0)).toBe(48);
+  expect(supplied).toEqual({ ...original, contributions: supplied.contributions });
+  expect(data.mirror).toBe('STALE_SOURCE');
+  expect(data.phase?.phase).toBe('READY');
+  expect(data.roots.funding.escrows).toMatchObject([{ status: 'OPEN', held_u: 48, sessionKey: original.source.sessionKey }]);
+  expect(data.finance).toEqual([]);
+  expect(data.publication.every((sample) => sample.event === 'readonly-complete')).toBe(true);
+  expect(data.beforeWrite).toEqual(data.original.rows);
+  expect(data.rows).toEqual(data.original.rows);
+});
+
+
+test('R03 D3 reads the single-hand archive written by the v1 baseline in native Edge', async ({ page }, info) => {
+  const { execFileSync } = await import('node:child_process');
+  const path = await import('node:path');
+  const { build } = await import('vite');
+  const revision = '066056559155ace476e5cfb4c35b70f8e2a0b03a';
+  const fixturePath = 'tests/e2e/fixtures/s2-06d-funding-browser.ts';
+  // Produce the old writer in memory. The new reader opens its actual, completed native database after reload.
+  const built = await build({
+    configFile: false, publicDir: false, logLevel: 'error',
+    build: { write: false, minify: false, target: 'es2022', lib: { entry: fixturePath, formats: ['es'] } },
+    plugins: [{
+      name: 'v1-original-sources', enforce: 'pre',
+      load(id) {
+        const name = path.relative(process.cwd(), id).split(path.sep).join('/');
+        if (name === fixturePath || name.startsWith('Src/')) {
+          return execFileSync('git', ['show', revision + ':' + name], { encoding: 'utf8' });
+        }
+      },
+    }],
+  });
+  if ('on' in built) throw new Error('Expected one v1 browser module.');
+  const output = (Array.isArray(built) ? built[0] : built).output;
+  const entry = output.find((item) => item.type === 'chunk' && item.isEntry);
+  if (!entry || entry.type !== 'chunk') throw new Error('Missing baseline writer.');
+  await openOrigin(page);
+  await page.route('**/tests/e2e/fixtures/s2-06d-funding-browser.ts', (route) =>
+    route.fulfill({ contentType: 'text/javascript', body: entry.code }), { times: 1 });
+  const challengeId = 'r03-original-v1-single-hand';
+  const baseline = await publicationFixture(page, false);
+  const old = await baseline.evaluate(async (fixture, id) => {
+    const result = await fixture.startPublicationScenario(id, 'none');
+    await fixture.closeLivePublication(id);
+    return result;
+  }, challengeId);
+  expectOriginalPublication(old.rows, old.probe, 1);
+  await page.reload();
+  const current = await publicationFixture(page, false);
+  const history = await current.evaluate((f, db) => f.readR03History(db), old.probe.databaseInstanceId);
+  expect(history.rows).toEqual(old.rows);
+  expect(history.details).toHaveLength(1);
+  expect(history.details[0].probe).toEqual(old.probe);
+  expect(history.details[0].verification.status).toBe('COMMITTED');
+  expect(history.details[0].handle.result?.status).toBe('PUBLISHED');
+  const replay = await recover(current, old.probe, 'publish');
+  expect(replay.result?.status).toBe('PUBLISHED');
+  expect((await current.evaluate((f) => f.readRows()))).toEqual(old.rows);
+  const denied = await current.evaluate((f, id) => f.startAdmissionChallenge(id), challengeId);
+  expect(denied).toMatchObject({ ok: false, code: 'FUNDING_OWNERSHIP_UNAVAILABLE' });
+  const admitted = await current.evaluate((f, id) => f.startAdmissionChallenge(id), challengeId + '-fresh');
+  expectAdmitted(admitted);
+  await current.evaluate((f, id) => f.closeAdmissionChallenge(id), challengeId + '-fresh');
+  await info.attach('r03-v1-baseline-edge', { contentType: 'application/json', body: JSON.stringify({
+    revision, browserVersion: page.context().browser()?.version(), old, history, replay, denied, admitted,
+  }, null, 2) });
+});
+
+test('R03 C7 freezes swapped publication ordinals even when the global sequence has no gaps', async ({ page }, info) => {
+  const { browser, data, h2 } = await completedR03(page, info, 'r03-swapped-ordinals');
+  const h1 = data.original.h1;
+  const result = await browser.evaluate((f, input) => f.reverseR03Ordinals(JSON.parse(input.h1), JSON.parse(input.h2)),
+    { h1: JSON.stringify(h1), h2: JSON.stringify(h2) });
+  expect(result.damaged.handSettledPublications).toContainEqual(expect.objectContaining({ eventId: h1.eventId, publicationOrdinal: 2 }));
+  expect(result.damaged.handSettledPublications).toContainEqual(expect.objectContaining({ eventId: h2.eventId, publicationOrdinal: 1 }));
+  expect(result.verification.status).toBe('UNKNOWN');
+  expect(result.recovery.discovery).toBe('UNKNOWN');
+  expect(result.after).toEqual(result.damaged);
+  await attachPublication(info, page, result);
+});
+
+test('R03 C10 closes H2 authority after another tab acquires the live challenge lock', async ({ page, context }, info) => {
+  const browser = await publicationFixture(page);
+  const peer = await context.newPage();
+  await openOrigin(peer);
+  await page.exposeFunction('transferR03ChallengeLock', (name: string) =>
+    peer.evaluate((key) => new Promise<void>((resolve, reject) => {
+      void navigator.locks.request(key, { mode: 'exclusive', steal: true }, async (lock) => {
+        if (!lock) throw new Error('Expected the independent tab to acquire the challenge lock.');
+        resolve();
+        await new Promise<void>(() => { /* Closing the independent tab releases its lock. */ });
+      }).catch(reject);
+    }), name));
+  const id = 'r03-h2-live-lock-loss';
+  const result = await browser.evaluate((fixture, name) => fixture.loseR03LiveLock(name), id);
+  await attachPublication(info, page, result);
+  expect(result.before.ports.original).toBe('WAITING');
+  expect(result.before.roots.funding.escrows).toMatchObject([{ handId: result.opened.identity.handId, status: 'OPEN' }]);
+  expectLocks(result.before.locks, result.databaseInstanceId, [id]);
+  expectLocks(result.locks, result.databaseInstanceId, [id]);
+  expect(result.before.locks.held[0].clientId).not.toBe(result.locks.held[0].clientId);
+  expect(result.priorEpoch).toBeGreaterThan(0);
+  expect(result.before.h2Epoch).toBeGreaterThan(0);
+  expect(result.h2Epoch).toBeUndefined();
+  expect(result.oldEpoch).toBeUndefined();
+  expect(result.phase?.phase).toBe('FROZEN');
+  expect(result.old).toMatchObject({ oldFunding: false, oldPublication: false });
+  expect(result.staleAction).toBeUndefined();
+  expect(result.actionError).toMatch(/Action rejected for human/);
+  expect(result.reconciled).not.toBe('COMMITTED_UNPUBLISHED');
+  expect(result.publish.status).toBe('UNAVAILABLE');
+  expect(result.historical).toMatchObject({ status: 'PUBLISHED', publication: { handId: result.h1.handId } });
+  expect(result.replay).toEqual(result.historical);
+  expect(result.misuse.status).toBe('UNAVAILABLE');
+  expect(result.fresh).toMatchObject({ status: 'AVAILABLE', events: [{ handId: result.h1.handId }] });
+  expect(result.finance.map(({ event }) => event)).not.toContain('readwrite');
+  expect(result.publication.map(({ event }) => event)).not.toContain('readwrite');
+  expect(result.roots.funding).toEqual(result.before.roots.funding);
+  expect(result.rows).toEqual(result.beforeRows);
+  expect(result.rows.settlementEvidence).toHaveLength(1);
+  await peer.close();
+});

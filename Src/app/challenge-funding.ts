@@ -186,14 +186,18 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
   let pendingRuntime: Runtime | undefined;
   let admittedSession: string | undefined;
   const admittedCoordinators = new WeakSet<object>();
-  let binding: {
+  interface HandBinding {
     readonly identity: HandFundingIdentity;
     readonly epoch: number;
     readonly terminal?: BoundTerminalFunding;
     readonly notify: () => void;
     readonly planPort: SettlementPlanReadPort;
     readonly readCurrentTerminal: () => CurrentFundingTerminal | undefined;
-  } | undefined;
+    publisher?: ReturnType<typeof createHandSettledPublisher>;
+    notified: boolean;
+  }
+  let binding: HandBinding | undefined;
+  let pendingBinding: HandBinding | undefined;
   let blocked = false;
   let continuationFrozen = false;
   let opening = false;
@@ -201,17 +205,16 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
   let original: OpenResult | undefined;
   let originalIntent: string | undefined;
   let storageUnavailable = false;
-  let settlementNotified = false;
-  let publisher: ReturnType<typeof createHandSettledPublisher> | undefined;
   const continuationOpeningKeys = new Set<string>();
   const continuationsByEvent = new Map<string, { readonly boundary: HandBoundaryRef;
     readonly opening: ContinuationOpening<Input['endpoints']>;
     readonly position: PositionSnapshot }>();
 
-  function readSettlement() {
-    const result = binding?.terminal?.read();
+  function readBoundSettlement(current: HandBinding | undefined) {
+    const result = current?.terminal?.read();
     return result?.status === 'COMMITTED_UNPUBLISHED' ? result : storageUnavailable ? unavailable : result ?? pending;
   }
+  function readSettlement() { return readBoundSettlement(binding); }
 
   function stop(): void {
     blocked = true;
@@ -222,20 +225,22 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
   }
 
   function notifySettlement(current: NonNullable<typeof binding>, status: SettlementStatus): void {
-    if (status !== 'COMMITTED_UNPUBLISHED' || settlementNotified) return;
-    settlementNotified = true;
+    if (status !== 'COMMITTED_UNPUBLISHED' || current.notified || current !== binding) return;
+    current.notified = true;
     try { current.notify(); } catch { /* The committed D3 evidence is still readable. */ }
   }
 
   function publisherFor(current: NonNullable<typeof binding>) {
-    if (publisher) return publisher;
+    if (binding !== current) return;
+    if (current.publisher) return current.publisher;
     const committed = current.terminal?.read();
     if (!persistence || !publicationStorage || committed?.status !== 'COMMITTED_UNPUBLISHED') return;
     const { evidence, receipt } = committed;
-    const originalTerminal = current.readCurrentTerminal();
+    let originalTerminal: CurrentFundingTerminal | undefined;
+    try { originalTerminal = current.readCurrentTerminal(); } catch { return; }
     if (!originalTerminal || !sameHand(evidence.identity, current.identity)) return;
 
-    publisher = createHandSettledPublisher({
+    current.publisher = createHandSettledPublisher({
       source: Object.freeze({ databaseInstanceId: persistence.databaseInstanceId, evidence }),
       receipt,
       storage: publicationStorage,
@@ -251,7 +256,7 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
       verifyFunding: (candidate) => current.terminal?.verifyFunding(candidate) ?? false,
       notify: current.notify,
     });
-    return publisher;
+    return current.publisher;
   }
 
   async function reconcilePublication(): Promise<FundingPublicationResult> {
@@ -266,7 +271,7 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
       notifySettlement(current, result.status);
       if (result.status === 'COMMITTED_UNPUBLISHED' && !blocked) void publisherFor(current)?.publish();
     }
-    return readSettlement();
+    return readBoundSettlement(current);
   }
 
   const lifecycle = createLifecycle({
@@ -311,7 +316,7 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
   });
   function readSettledHand(identity: HandFundingIdentity, commit: ContinuationCommit) {
     const currentBinding = binding;
-    const publication = publisher?.read();
+    const publication = currentBinding?.publisher?.read();
     if (blocked || !currentBinding || !sameHand(currentBinding.identity, identity) || !currentBinding.terminal ||
         publication?.status !== 'PUBLISHED' || !sameHand(publication.receipt, identity) ||
         publication.receipt.fundingTransactionId !== commit.transactionId ||
@@ -351,6 +356,7 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
       return readSettledHand(identity, commit).outcome;
     },
     prepareContinuation(identity, commit): ContinuationPreparation<Input['endpoints']> {
+      if (!original?.ok || !sameHand(original.identity, identity)) throw new Error('Only H1 can open a continuation.');
       const { root, publication, outcome } = readSettledHand(identity, commit);
       if (!outcome || !aiInitialStacks_u) throw new Error('The validated challenge configuration is unavailable.');
       if (outcome !== 'MATCH_CONTINUES') return Object.freeze({ outcome });
@@ -389,15 +395,18 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
     },
     settlement: Object.freeze({
       bind(identity: HandFundingIdentity, planPort: SettlementPlanReadPort, notify: () => void) {
-        const evidence = funding.readOpeningEvidence();
-        const epoch = runtime?.lifecycle.requestHandPermit();
-        if (!opening || blocked || binding || !evidence || !sameHand(evidence.fundingReceipt.escrow, identity) ||
+        const next = continuing && binding && continuationFor(binding.identity);
+        const evidence = next ? funding.readContinuationEvidence(next.opening.openingKey, next.opening.handId)
+          : funding.readOpeningEvidence();
+        const boundRuntime = next ? pendingRuntime : runtime;
+        const epoch = boundRuntime?.lifecycle.requestHandPermit();
+        if ((next ? pendingBinding || identity.handId !== next.opening.handId : !opening || binding) ||
+            blocked || !evidence?.ownerReceipt || !sameHand(evidence.fundingReceipt.escrow, identity) ||
             evidence.ownerReceipt.version.sessionKey !== identity.sessionKey ||
             evidence.ownerReceipt.version.handId !== identity.handId || epoch === undefined) {
           throw new Error('Invalid opening receipt binding.');
         }
         onBind?.(identity);
-        const boundRuntime = runtime;
         function readCurrentTerminal() {
           if (runtime !== boundRuntime) return;
           const handoff = boundRuntime?.getTerminalHandoff?.();
@@ -409,16 +418,18 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
         }
         const terminal = persistence && funding.settlement.bindTerminalPlan({ identity, planPort, readCurrentTerminal });
         if (persistence && !terminal) throw new Error('Invalid terminal funding source binding.');
+        const current: HandBinding = { identity, epoch, terminal, notify, planPort, readCurrentTerminal, notified: false };
         const port = Object.freeze({
           read(): LifecycleSettlementRead {
-            return this === port ? publisher?.read() ?? { status: readSettlement().status } : unauthorized;
+            return this === port ? current.publisher?.read() ?? { status: readBoundSettlement(current).status } : unauthorized;
           },
         });
-        binding = Object.freeze({ identity, epoch, terminal, notify, planPort, readCurrentTerminal });
+        if (next) pendingBinding = current;
+        else binding = current;
         return port;
       },
       onPlanReady(identity: HandFundingIdentity) {
-        const current = binding;
+        const current = pendingBinding?.identity === identity ? pendingBinding : binding;
         if (!current?.terminal || current.identity !== identity) return;
         // C can reach READY before the synchronous opening/action call returns.
         void Promise.resolve().then(async () => {
@@ -426,10 +437,10 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
           const result = await current.terminal!.settle();
           notifySettlement(current, result.status);
           if (result.status === 'COMMITTED_UNPUBLISHED' && !blocked) await publisherFor(current)?.publish();
-        }).catch(() => stop());
+        }).catch(() => { if (binding === current) stop(); });
       },
-      verifyFunding: (receipt: FundingConfirmation) => publisher?.verifyFunding(receipt) ?? false,
-      verifyPublication: (publication: PublicationConfirmation) => publisher?.verifyPublication(publication) ?? false,
+      verifyFunding: (receipt: FundingConfirmation) => binding?.publisher?.verifyFunding(receipt) ?? false,
+      verifyPublication: (publication: PublicationConfirmation) => binding?.publisher?.verifyPublication(publication) ?? false,
     }),
   });
   if (!registration.ok) {
@@ -603,9 +614,13 @@ function assembleChallengeFunding<Input extends CoordinatorInput, Runtime extend
     if (!lifecycleStatus || !sameHand(lifecycleStatus.identity, result.identity) ||
         lifecycleStatus.phase === 'REJECTED' || lifecycleStatus.phase === 'FROZEN') return lockOpening(result.identity);
     const priorRuntime = runtime;
-    if (!committed || !pendingRuntime || !funding.admit(result.identity.sessionKey)) return lockOpening(result.identity);
+    if (!committed || !pendingRuntime || !pendingBinding || !sameHand(pendingBinding.identity, result.identity) ||
+        pendingRuntime.lifecycle.requestHandPermit() !== pendingBinding.epoch ||
+        !funding.admit(result.identity.sessionKey)) return lockOpening(result.identity);
     if (priorRuntime) admittedCoordinators.delete(priorRuntime);
     runtime = pendingRuntime;
+    binding = pendingBinding;
+    pendingBinding = undefined;
     pendingRuntime = undefined;
     admittedSession = result.identity.sessionKey;
     admittedCoordinators.add(runtime);

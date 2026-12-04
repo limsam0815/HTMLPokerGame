@@ -1,4 +1,7 @@
 import { isFundingAmount, handSettledEventId } from './FundingTypes';
+import { createPositionSnapshot } from '../positions';
+import { D03_AI_SEAT_ORDER, SeatMap } from '../seat-map';
+import { allocatePotPayouts, calculatePotStructure } from '../settlement/SettlementCalculator';
 import type {
   ActionFundingReceipt, FundingErrorCode, FundingIdempotencyRecord, FundingReceipt, FundingResult, FundingTransaction,
   HandCommandReceipt, HandEscrow, HandFundingIdentity, HandSettledEvent,
@@ -127,17 +130,110 @@ function sameHand(left: HandFundingIdentity, right: HandFundingIdentity): boolea
   return left.challengeId === right.challengeId && left.sessionKey === right.sessionKey && left.handId === right.handId;
 }
 
+function continuationPotsMatch(
+  plan: TerminalFundingPlan, escrow: HandEscrow, accounts: readonly PlayerAccount[], folded: ReadonlySet<string>,
+): boolean {
+  const button = accounts.find((account) => account.physicalSeatId === escrow.buttonSeatId);
+  if (!button) return false;
+  const seats = SeatMap.create(accounts.map((a) => ({ playerId: a.playerId, kind: a.playerKind,
+    seatBinding: a.physicalSeatId, rosterSlot: D03_AI_SEAT_ORDER.indexOf(a.physicalSeatId) + 1 })));
+  const positionSnapshot = createPositionSnapshot(seats, button.playerId);
+  if (positionSnapshot.seatMapVersion !== escrow.seatMapVersion) return false;
+  const structure = calculatePotStructure({ positionSnapshot, players: plan.contributions.map((row) => ({
+    ...row, status: folded.has(row.playerId) ? 'folded' : 'active',
+  })) });
+  return structure.refunds.length === plan.refunds.length && structure.refunds.every((expected) =>
+    plan.refunds.some((refund) => refund.playerId === expected.playerId && refund.amount_u === expected.amount_u &&
+      refund.fromThreshold_u === expected.fromThreshold_u && refund.throughThreshold_u === expected.throughThreshold_u)) &&
+    structure.pots.length === plan.pots.length && structure.pots.every((expected) => {
+      const pot = plan.pots[expected.potIndex];
+      if (pot.amount_u !== expected.amount_u || pot.eligiblePlayerIds.length !== expected.eligiblePlayerIds.length ||
+          pot.eligiblePlayerIds.some((id) => !expected.eligiblePlayerIds.includes(id))) return false;
+      return allocatePotPayouts(pot.amount_u, pot.winnerIds, positionSnapshot)
+        .every((payout, i) => payout.amount_u === pot.payouts[i].amount_u);
+    });
+}
+
+// A continuation may only advance the exact H1 candidate previously projected by this ledger.
+// Its already-verified prefix stays in the root. Only INITIALIZE is shared by the two archives.
+function continuationHistory(root: LedgerRoot, identity: SettleHandIdentity, prior: TerminalFundingEvidence) {
+  const registration = root.continuations[0];
+  if (root.continuations.length !== 1 || !registration) return;
+  const boundary = registration.handBoundaryRef;
+  const receipt = prior.settlementReceipt;
+  const { eventId, event } = prior.outboxItem;
+  const authority = JSON.parse(boundary.authorityReference);
+  if (!sameHand(prior.identity, boundary) || identity.challengeId !== boundary.challengeId ||
+      identity.sessionKey === boundary.sessionKey || identity.handId !==
+        JSON.stringify(['s2-06d-hand-v1', boundary.challengeId, eventId]) ||
+      registration.openingKey !== JSON.stringify(['s2-06d-continuation-v1', boundary.challengeId, eventId]) ||
+      !Array.isArray(authority) || !validId(authority[1]) || boundary.authorityReference !== JSON.stringify([
+        's2-06d-hand-settled-authority-v1', authority[1], receipt.transactionId, eventId,
+      ]) || receipt.transactionId !== boundary.fundingTransactionId || eventId !== boundary.handSettledEventId ||
+      eventId !== handSettledEventId(boundary) || receipt.handSettledEventId !== eventId ||
+      receipt.escrow.status !== 'SETTLED' || receipt.escrow.held_u !== 0 ||
+      receipt.source.ruleRevision !== boundary.ruleRevision || event.finalAccounts !== receipt.accounts ||
+      event.committedLedgerVersion !== receipt.committedLedgerVersion ||
+      event.committedRootRevision !== receipt.committedRootRevision ||
+      root.pendingEvents.length !== 1 || root.pendingEvents[0] !== prior.outboxItem) return;
+
+  const end = prior.transactions.length;
+  if (end !== receipt.committedRootRevision || prior.transactions.at(-1)?.receipt !== receipt ||
+      prior.transactions.some((row, index) => root.transactions[index] !== row || root.receipts[index] !== row.receipt) ||
+      prior.entries.some((entry, index) => root.entries[index] !== entry) ||
+      prior.idempotency.some((row, index) => {
+        const original = root.idempotency[index];
+        return !original || original.transactionId !== row.transactionId || original.key !== row.key ||
+          original.identity !== row.identity || original.normalizedRequest !== row.normalizedRequest;
+      })) return;
+  const opening = root.transactions.find((row) => row.transactionId === registration.openingTransactionId);
+  const open = opening?.receipt;
+  if (!open || root.transactions[end] !== opening || open.identity.type !== 'OPEN_HAND' ||
+      open.identity.openingKey !== registration.openingKey || open.identity.handId !== identity.handId ||
+      open.buyIns !== registration.buyIns || open.escrow?.status !== 'OPEN' || !sameHand(open.escrow, identity)) return;
+  const init = prior.transactions.find((tx) => tx.receipt.identity.type === 'INITIALIZE');
+  if (!init || prior.transactions[0] !== init) return;
+  const transactions = [init, ...root.transactions.slice(end)];
+  const entries = [...prior.entries.filter((row) => row.transactionId === init.transactionId),
+    ...root.entries.slice(prior.entries.length)];
+  const idempotency = [root.idempotency[0], ...root.idempotency.slice(end)];
+  const receipts = [init.receipt, ...root.receipts.slice(end)];
+
+  const eligible = receipt.accounts.filter((row) => row.playerKind === 'ai' && row.available_u === 0)
+    .sort((a, b) => a.playerId < b.playerId ? -1 : Number(a.playerId > b.playerId));
+  if (open.buyIns.length !== eligible.length || eligible.some((account, i) => {
+    const buy = registration.buyIns[i];
+    return buy.type !== 'BuyInApplied' || buy.aiId !== account.playerId || buy.physicalSeatId !== account.physicalSeatId ||
+      buy.amount_u !== account.initial_u || buy.amount_u <= 0 || buy.challengeId !== identity.challengeId ||
+      buy.handBoundaryRef !== boundary || buy.openingTransactionId !== open.transactionId ||
+      buy.ledgerVersion !== open.committedLedgerVersion || buy.rootRevision !== open.committedRootRevision ||
+      buy.stateRevision !== receipt.committedLedgerVersion ||
+      buy.eventId !== JSON.stringify(['s2-06d-buy-in-v1', boundary.challengeId, boundary.sessionKey,
+        boundary.handId, account.playerId]);
+  })) return;
+  const openingAccounts = new Map(receipt.accounts.map((account) => {
+    const buy = registration.buyIns.find((row) => row.aiId === account.playerId);
+    const amount = buy?.amount_u ?? 0;
+    return [account.playerId, { ...account, available_u: account.available_u + amount,
+      totalInjected_u: account.totalInjected_u + amount, buyInCount: account.buyInCount + Number(!!buy) }] as const;
+  }));
+  return { transactions, entries, idempotency, receipts, openingAccounts, registration, prior: receipt };
+}
+
 function verifyHistory(
   root: LedgerRoot,
   escrow: HandEscrow & { readonly status: 'OPEN' },
   identity: SettleHandIdentity,
   source: TerminalFundingPlan['source'],
   readOwnerReceipt: (receipt: FundingReceipt) => HandCommandReceipt | undefined,
+  predecessor?: TerminalFundingEvidence,
 ) {
-  const { transactions, idempotency, receipts, entries, accounts, configuration } = root;
+  const continuation = predecessor && continuationHistory(root, identity, predecessor);
+  if (predecessor ? !continuation : root.continuations.length !== 0) return;
+  const { accounts, configuration } = root;
+  const { transactions, idempotency, receipts, entries } = continuation ?? root;
   if (transactions.length < 2 || transactions.length !== receipts.length || transactions.length !== idempotency.length ||
-      configuration?.ruleRevision !== source.ruleRevision || escrow.initialTotal_u !== root.totalInjected_u ||
-      root.continuations.length !== 0) return;
+      configuration?.ruleRevision !== source.ruleRevision || escrow.initialTotal_u !== root.totalInjected_u) return;
   const originalOpening = receipts[1];
   const openIdentity = originalOpening.identity;
   const openingEscrow = originalOpening.escrow;
@@ -147,7 +243,7 @@ function verifyHistory(
       !openingOwner || openingOwner.commandId !== openIdentity.openingKey ||
       openingOwner.firstSeq !== 1 || openingOwner.lastSeq !== 1) return;
   const openingReceipt: OpeningFundingReceipt = Object.freeze({ ...originalOpening, identity: openIdentity,
-    escrow: openingEscrow, openingReceipt: openingOwner, buyIns: Object.freeze([]) });
+    escrow: openingEscrow, openingReceipt: openingOwner, buyIns: originalOpening.buyIns ?? Object.freeze([]) });
   const actionReceipts: ActionFundingReceipt[] = [];
   const folded = new Set<string>();
   const starting = new Map(accounts.map((account) => [account.playerId, account]));
@@ -157,6 +253,7 @@ function verifyHistory(
   let held_u = 0;
   let entryIndex = 0;
   let ledgerVersion = 0;
+  let rootRevision = 0;
   let previousOwner: HandCommandReceipt | undefined;
   for (const [index, transaction] of transactions.entries()) {
     const { receipt, key, transactionId } = transaction;
@@ -166,6 +263,11 @@ function verifyHistory(
     const expectedVersions = payload[4];
     const entryCount = receipt.entryIds.length;
     const expectedType = index === 0 ? 'INITIALIZE' : index === 1 ? 'OPEN_HAND' : 'ACTION';
+    if (continuation && index === 1) {
+      ledgerVersion = continuation.prior.committedLedgerVersion;
+      rootRevision = continuation.prior.committedRootRevision;
+      for (const account of continuation.openingAccounts.values()) available.set(account.playerId, account.available_u);
+    }
     if (scope.type !== expectedType || scope.challengeId !== identity.challengeId ||
         receipt !== receipts[index] || receipt.transactionId !== transactionId ||
         replay.key !== key || replay.transactionId !== transactionId || replay.identity !== scope ||
@@ -173,11 +275,12 @@ function verifyHistory(
         payload[0] !== 's2-06d-funding-v1' || payload[1] !== scope.type ||
         payload[2] !== key || payload[3] !== identity.challengeId ||
         !Array.isArray(expectedVersions) || expectedVersions.length !== 2 ||
-        expectedVersions[0] !== ledgerVersion || expectedVersions[1] !== index ||
-        receipt.expectedLedgerVersion !== ledgerVersion || receipt.expectedRootRevision !== index ||
+        expectedVersions[0] !== ledgerVersion || expectedVersions[1] !== rootRevision ||
+        receipt.expectedLedgerVersion !== ledgerVersion || receipt.expectedRootRevision !== rootRevision ||
         receipt.committedLedgerVersion !== ledgerVersion + Number(entryCount > 0) ||
-        receipt.committedRootRevision !== index + 1) return;
+        receipt.committedRootRevision !== rootRevision + 1) return;
     ledgerVersion = receipt.committedLedgerVersion;
+    rootRevision = receipt.committedRootRevision;
     if (scope.type === 'INITIALIZE') {
       if (entryCount !== accounts.length || receipt.escrow || receipt.zeroAmountRecord || payload.length !== 9 ||
           payload[5] !== configuration.configurationId || payload[6] !== configuration.configurationVersion ||
@@ -186,11 +289,13 @@ function verifyHistory(
       const openingPlayers = openingEscrow.players.map(({ playerId, physicalSeatId, initial_u }) => [
         playerId, physicalSeatId, initial_u,
       ]);
-      if (entryCount !== 2 || receipt.zeroAmountRecord || payload.length !== 14 || payload[5] !== escrow.openingKey ||
-          payload[6] !== identity.handId || payload[7] !== 'FIRST_HAND' || payload[8] !== escrow.buttonSeatId ||
-          payload[9] !== source.ruleRevision || payload[10] !== source.seatMapVersion ||
-          JSON.stringify(payload[11]) !== JSON.stringify(openingPlayers) ||
-          !Array.isArray(payload[12]) || payload[12].length !== 0) return;
+      const boundary = continuation?.registration.handBoundaryRef;
+      const origin = boundary ? ['CONTINUATION', boundary.challengeId, boundary.sessionKey, boundary.handId,
+        boundary.fundingTransactionId, boundary.handSettledEventId, boundary.authorityReference, boundary.ruleRevision] : ['FIRST_HAND'];
+      const buyIns = openingReceipt.buyIns.map((buy) => [buy.aiId, buy.physicalSeatId, buy.amount_u]);
+      if (entryCount !== buyIns.length + 2 || receipt.zeroAmountRecord || payload.length !== 13 + origin.length ||
+          JSON.stringify(payload.slice(5, -1)) !== JSON.stringify([escrow.openingKey, identity.handId, ...origin,
+            escrow.buttonSeatId, source.ruleRevision, source.seatMapVersion, openingPlayers, buyIns])) return;
     }
     if (scope.type !== 'INITIALIZE') {
       const owner = scope.type === 'OPEN_HAND' ? openingOwner : readOwnerReceipt(receipt);
@@ -246,16 +351,23 @@ function verifyHistory(
         available.set(entry.playerId, entry.amount_u);
         continue;
       }
-      if ((entry.type !== 'BLIND' && entry.type !== 'ACTION') || entry.sessionKey !== identity.sessionKey ||
-          entry.handId !== identity.handId || entry.openingKey !== escrow.openingKey ||
+      if (entry.sessionKey !== identity.sessionKey || entry.handId !== identity.handId || entry.openingKey !== escrow.openingKey) return;
+      if (entry.type === 'BUY_IN') {
+        const buy = continuation?.registration.buyIns[sequence];
+        if (!buy || scope.type !== 'OPEN_HAND' || entry.playerId !== buy.aiId || entry.amount_u !== buy.amount_u ||
+            entry.eventId !== buy.eventId || entry.handBoundaryRef !== buy.handBoundaryRef ||
+            entry.from.kind !== 'CHALLENGE_BUY_IN' || entry.to.kind !== 'PLAYER' || entry.to.playerId !== buy.aiId) return;
+        continue;
+      }
+      if ((entry.type !== 'BLIND' && entry.type !== 'ACTION') ||
           entry.from.kind !== 'PLAYER' || entry.from.playerId !== entry.playerId || entry.to.kind !== 'ESCROW' ||
           entry.to.sessionKey !== identity.sessionKey || entry.to.handId !== identity.handId) return;
       if (entry.type === 'BLIND') {
         if (scope.type !== 'OPEN_HAND' || (entry.blind !== 'SB' && entry.blind !== 'BB') ||
             blindKinds.has(entry.blind) || paid.get(entry.playerId) !== 0) return;
-        const blinds = payload[13];
-        if (!Array.isArray(blinds) || blinds.length !== entryCount ||
-            JSON.stringify(blinds[sequence]) !== JSON.stringify([entry.blind, entry.playerId, entry.physicalSeatId,
+        const blinds = payload.at(-1);
+        if (!Array.isArray(blinds) || blinds.length !== 2 ||
+            JSON.stringify(blinds[sequence - openingReceipt.buyIns.length]) !== JSON.stringify([entry.blind, entry.playerId, entry.physicalSeatId,
               entry.amount_u, ['PLAYER', entry.playerId], ['ESCROW', identity.handId]])) return;
         blindKinds.add(entry.blind);
       } else if (scope.type !== 'ACTION' || entry.playerId !== scope.playerId ||
@@ -273,9 +385,10 @@ function verifyHistory(
     }
     if (receipt.accounts.length !== accounts.length || receipt.accounts.some((account) => {
       const finalAccount = starting.get(account.playerId);
+      const carried = scope.type === 'INITIALIZE' ? undefined : continuation?.openingAccounts.get(account.playerId);
       return !finalAccount || account.physicalSeatId !== finalAccount.physicalSeatId ||
         account.playerKind !== finalAccount.playerKind || account.initial_u !== finalAccount.initial_u ||
-        account.totalInjected_u !== account.initial_u || account.buyInCount !== 0 ||
+        account.totalInjected_u !== (carried?.totalInjected_u ?? account.initial_u) || account.buyInCount !== (carried?.buyInCount ?? 0) ||
         account.available_u !== available.get(account.playerId);
     }) || new Set(receipt.accounts.map(({ playerId }) => playerId)).size !== accounts.length) return;
     if (scope.type !== 'INITIALIZE') {
@@ -288,16 +401,17 @@ function verifyHistory(
           snapshot.paidByPlayer_u.some(({ playerId, amount_u }) => amount_u !== paid.get(playerId))) return;
     }
   }
-  const startingTotal = sumAmounts(accounts.map(({ initial_u }) => initial_u));
+  const startingTotal = sumAmounts(accounts.map(({ totalInjected_u }) => totalInjected_u));
   const availableTotal = sumAmounts(accounts.map(({ available_u }) => available_u));
-  if (entryIndex !== entries.length || ledgerVersion !== root.ledgerVersion || transactions.length !== root.rootRevision ||
+  if (entryIndex !== entries.length || ledgerVersion !== root.ledgerVersion || rootRevision !== root.rootRevision || blindKinds.size !== 2 ||
       receipts.at(-1)?.accounts !== accounts || receipts.at(-1)?.escrow !== escrow ||
       held_u !== escrow.held_u || startingTotal !== root.totalInjected_u || availableTotal === undefined ||
       availableTotal + held_u !== root.totalInjected_u || escrow.players.length !== accounts.length ||
       new Set(escrow.players.map(({ playerId }) => playerId)).size !== accounts.length ||
       escrow.players.some(({ playerId, physicalSeatId, initial_u }) =>
-        starting.get(playerId)?.physicalSeatId !== physicalSeatId || starting.get(playerId)?.initial_u !== initial_u)) return;
-  return { openingReceipt, actionReceipts: Object.freeze(actionReceipts), paid, folded };
+        starting.get(playerId)?.physicalSeatId !== physicalSeatId ||
+        (continuation?.openingAccounts.get(playerId)?.available_u ?? starting.get(playerId)?.initial_u) !== initial_u)) return;
+  return { openingReceipt, actionReceipts: Object.freeze(actionReceipts), paid, folded, entries, transactions, idempotency };
 }
 
 export function validateSettlementPlan(
@@ -306,6 +420,7 @@ export function validateSettlementPlan(
   identity: SettleHandIdentity,
   key: string,
   readOwnerReceipt: (receipt: FundingReceipt) => HandCommandReceipt | undefined,
+  predecessor?: TerminalFundingEvidence,
 ): FundingResult<ValidatedSettlementPlan> {
   try {
     if (!validPlan(plan)) return fail('INVALID_REQUEST');
@@ -313,8 +428,9 @@ export function validateSettlementPlan(
     const [escrow] = root.escrows;
     if (!sameHand(source, identity) || identity.challengeId !== root.challengeId || root.escrows.length !== 1 ||
         escrow?.status !== 'OPEN' || !sameHand(escrow, identity)) return fail('STALE_SOURCE');
-    const history = verifyHistory(root, escrow, identity, source, readOwnerReceipt);
+    const history = verifyHistory(root, escrow, identity, source, readOwnerReceipt, predecessor);
     if (!history || history.paid.size !== plan.contributions.length ||
+        (predecessor && !continuationPotsMatch(plan, escrow, root.accounts, history.folded)) ||
         plan.contributions.some(({ playerId, handContribution_u }) => handContribution_u !== history.paid.get(playerId))) {
       return fail('FUNDING_INVARIANT');
     }
@@ -352,7 +468,7 @@ export function validateSettlementPlan(
     const normalizedRequest = Object.freeze({ payload: normalizedPayload, canonical: JSON.stringify(normalizedPayload) });
     return { ok: true, value: Object.freeze({ identity, key, plan, normalizedRequest,
       openingReceipt: history.openingReceipt, actionReceipts: history.actionReceipts,
-      entriesBefore: root.entries, transactionsBefore: root.transactions, idempotencyBefore: root.idempotency,
+      entriesBefore: history.entries, transactionsBefore: history.transactions, idempotencyBefore: history.idempotency,
       accountsBefore: root.accounts, escrowBefore: escrow,
     }) };
   } catch {

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ChipLedger } from '../../Src/domain/funding/ChipLedger';
 import { handSettledEventId } from '../../Src/domain/funding/FundingTypes';
 import type {
-  ActionRequest, FundingReceipt, FundingRequest, FundingResult, HandCommandReceipt, OpenHandRequest,
+  ActionRequest, ContinuationOpenHandRequest, FundingReceipt, FundingRequest, FundingResult, HandCommandReceipt, OpenHandRequest,
   SettleHandIdentity, SettlementBinding, SettlementPlanReadPort, TerminalFundingPlan,
 } from '../../Src/domain/funding/FundingTypes';
 import { createPositionSnapshot } from '../../Src/domain/positions';
@@ -58,6 +58,8 @@ function freeze<T>(value: T): T {
 }
 
 function fixture() {
+  let sessionKey: string = identity.sessionKey;
+  let handId: string = identity.handId;
   const adapter = Object.freeze({});
   const factory = ChipLedger.createForJointCommit(challengeId, adapter);
   const { ledger, validateForJointCommit } = factory;
@@ -163,8 +165,61 @@ function fixture() {
     return plan;
   }
 
+  function continuation(multipleBuyIns: boolean) {
+    const h1Binding = factory.bindSettlement(adapter, port, identity, () => active, (row) => ownerReceipts.get(row))!;
+    const h1Plan = settle170();
+    if (multipleBuyIns) plan = freeze({ ...h1Plan, pots: h1Plan.pots.map((pot) => ({
+      ...pot, winnerIds: ['human'], payouts: [{ playerId: 'human', amount_u: pot.amount_u }],
+    })) });
+    const h1 = accepted(ledger.prepareSettlement(h1Binding));
+    accepted(ledger.publishSettlement(h1Binding, h1.candidate));
+    const eventId = h1.evidence.outboxItem.eventId;
+    const boundary = { ...identity, fundingTransactionId: h1.receipt.transactionId, handSettledEventId: eventId,
+      authorityReference: JSON.stringify(['s2-06d-hand-settled-authority-v1', 'unit-instance', h1.receipt.transactionId, eventId]),
+      ruleRevision };
+    handId = JSON.stringify(['s2-06d-hand-v1', challengeId, eventId]);
+    sessionKey = 'hand-2';
+    const target = freeze({ type: 'SETTLE_HAND' as const, challengeId, sessionKey, handId });
+    const openingKey = JSON.stringify(['s2-06d-continuation-v1', challengeId, eventId]);
+    const buyIns = h1.receipt.accounts.filter((row) => row.available_u === 0 && row.playerKind === 'ai')
+      .map((row) => ({ playerId: row.playerId, physicalSeatId: row.physicalSeatId, amount_u: row.initial_u }));
+    const next: ContinuationOpenHandRequest = { ...request, ...versions(), handBoundaryRef: boundary, buyIns,
+      identity: { type: 'OPEN_HAND', challengeId, openingKey, handId }, sessionKey,
+      players: h1.receipt.accounts.map((row) => ({ ...row, initial_u: row.available_u +
+        (buyIns.find((buy) => buy.playerId === row.playerId)?.amount_u ?? 0) })),
+      blinds: request.blinds.map((blind) => ({ ...blind, to: { kind: 'ESCROW', sessionKey, handId } })) };
+    plan = undefined;
+    ownerSeq = 0;
+    const opened = commit(next);
+    const nextPort: SettlementPlanReadPort = Object.freeze({ read() {
+      return this === nextPort && plan ? { status: 'READY' as const, plan } : { status: 'WAITING' as const };
+    } });
+    const binding = factory.bindSettlement(adapter, nextPort, target, () => active, (row) => ownerReceipts.get(row))!;
+    commit(action('human', 0, 'check'));
+    commit(action('human', 40, 'raise'));
+    commit(action('ai-1', 29, 'call'));
+    commit(action('ai-2', 18, 'call'));
+    commit(action('human', 0, 'fold'));
+    const seq = ownerSeq + 4;
+    plan = freeze({ ...h1Plan, planId: 'H2-independent-plan',
+      source: { ...h1Plan.source, sessionKey, handId, bettingRevision,
+        handoffId: sessionKey + ':terminal:' + seq, cursor: { sessionKey, seq } },
+      contributions: [{ playerId: 'human', handContribution_u: 40 }, { playerId: 'ai-1', handContribution_u: 30 },
+        { playerId: 'ai-2', handContribution_u: 20 }],
+      refunds: [{ playerId: 'human', amount_u: 10, fromThreshold_u: 30, throughThreshold_u: 40 }],
+      pots: [
+        { potIndex: 0, amount_u: 60, eligiblePlayerIds: ['ai-1', 'ai-2'], winnerIds: ['ai-2'],
+          payouts: [{ playerId: 'ai-2', amount_u: 60 }] },
+        { potIndex: 1, amount_u: 20, eligiblePlayerIds: ['ai-1'], winnerIds: ['ai-1'],
+          payouts: [{ playerId: 'ai-1', amount_u: 20 }] },
+      ],
+      totals: { totalContributions_u: 90, totalRefunds_u: 10, totalPots_u: 80, totalPayouts_u: 80 },
+    });
+    return { h1, h1Binding, binding, nextPort, target, opened, plan };
+  }
+
   return {
-    ...factory, adapter, ownerReceipts, settle170, prepare, commit, action,
+    ...factory, adapter, ownerReceipts, settle170, prepare, commit, action, continuation,
     bind(planPort = port, target: SettleHandIdentity = identity) {
       return factory.bindSettlement(adapter, planPort, target, () => active, (receipt) => ownerReceipts.get(receipt));
     },
@@ -409,5 +464,63 @@ describe('D3 settlement reservation and archival evidence', () => {
     ownerReceipts.set(base.receipts[2], ownerReceipts.get(base.receipts[3])!);
     expect(ledger.prepareSettlement(binding)).toEqual({ ok: false, code: 'FUNDING_INVARIANT' });
     expect(ledger.snapshot()).toBe(base);
+  });
+});
+
+describe('R03 continuation settlement', () => {
+  it.each([false, true])('retains H1 and reconciles H2 refunds, side pots and buy-ins (multiple=%s)', (multiple) => {
+    const { ledger, continuation, ownerReceipts } = fixture();
+    const { h1, h1Binding, binding, opened } = continuation(multiple);
+    const base = ledger.snapshot();
+    const h2 = accepted(ledger.prepareSettlement(binding));
+    const { evidence, receipt } = h2;
+    expect(opened.expectedLedgerVersion).toBe(h1.receipt.committedLedgerVersion);
+    expect(opened.expectedRootRevision).toBe(h1.receipt.committedRootRevision);
+    expect(evidence.openingReceipt.buyIns).toBe(opened.buyIns);
+    expect(evidence.openingReceipt.buyIns.map((buy) => [buy.aiId, buy.amount_u]))
+      .toEqual(multiple ? [['ai-1', 60], ['ai-2', 20]] : []);
+    expect(evidence.entries.filter((e) => e.type === 'BUY_IN').map((e) => [e.playerId, e.amount_u]))
+      .toEqual(multiple ? [['ai-1', 60], ['ai-2', 20]] : []);
+    expect(evidence.entries.filter((e) => e.type === 'BLIND').map((e) => [e.playerId, e.amount_u]))
+      .toEqual([['ai-1', 1], ['ai-2', 2]]);
+    expect(evidence.entries.filter((e) => e.type === 'REFUND' || e.type === 'PAYOUT').map((e) =>
+      [e.type, e.playerId, e.amount_u])).toEqual([['REFUND', 'human', 10], ['PAYOUT', 'ai-2', 60], ['PAYOUT', 'ai-1', 20]]);
+    expect(evidence.escrowBefore.paidByPlayer_u.map((row) => [row.playerId, row.amount_u]))
+      .toEqual([['ai-1', 30], ['ai-2', 20], ['human', 40]]);
+    const zeros = evidence.actionReceipts.filter((r) => r.zeroAmountRecord);
+    expect(zeros.map((r) => r.zeroAmountRecord?.action)).toEqual(['check', 'fold']);
+    for (const row of zeros) {
+      expect(row.committedLedgerVersion).toBe(row.expectedLedgerVersion);
+      expect(row.committedRootRevision).toBe(row.expectedRootRevision + 1);
+      expect(row.ownerReceipt).toBe(ownerReceipts.get(evidence.transactions.find((t) => t.transactionId === row.transactionId)!.receipt));
+      expect(evidence.idempotency.find((r) => r.transactionId === row.transactionId)?.normalizedRequest).toBe(row.normalizedRequest);
+    }
+    expect(evidence.transactions.filter((t) => h1.evidence.transactions.includes(t))).toEqual([h1.evidence.transactions[0]]);
+    expect(evidence.entries.filter((e) => h1.evidence.entries.includes(e))).toEqual(h1.evidence.entries.filter((e) => e.type === 'INITIALIZE'));
+    expect(evidence.idempotency.filter((r) => h1.evidence.idempotency.includes(r))).toEqual([h1.evidence.idempotency[0]]);
+    expect(evidence.openingReceipt.openingReceipt).toBe(ownerReceipts.get(opened));
+    expect(balances(receipt.accounts)).toEqual(multiple ? { human: 150, 'ai-1': 50, 'ai-2': 60 } :
+      { human: 10, 'ai-1': 70, 'ai-2': 100 });
+    expect(receipt.accounts.map((a) => [a.playerId, a.totalInjected_u, a.buyInCount])).toEqual(multiple ?
+      [['ai-1', 120, 1], ['ai-2', 40, 1], ['human', 100, 0]] : [['ai-1', 60, 0], ['ai-2', 20, 0], ['human', 100, 0]]);
+    expect(receipt.escrow.held_u).toBe(0);
+    expect(ledger.publishSettlement(h1Binding, h2.candidate).ok).toBe(false);
+    expect(ledger.discardSettlement(h1Binding, h2.candidate)).toBe(false);
+    expect(ledger.snapshot()).toBe(base);
+    expect(accepted(ledger.publishSettlement(binding, h2.candidate)).evidence).toBe(evidence);
+    expect(ledger.snapshot().pendingEvents).toEqual([h1.evidence.outboxItem, evidence.outboxItem]);
+    expect(ledger.snapshot().transactions.find((t) => t.transactionId === h1.receipt.transactionId)).toBe(h1.transaction);
+    expect(ledger.prepareSettlement(binding).ok).toBe(false);
+  });
+
+  it('refuses equal-total H2 contributions reassigned between players', () => {
+    const { ledger, continuation, replacePlan } = fixture();
+    const { h1, binding, plan } = continuation(true);
+    const base = ledger.snapshot();
+    replacePlan(freeze({ ...plan, contributions: plan.contributions.map((row, i) =>
+      ({ ...row, handContribution_u: [39, 31, 20][i] })) }));
+    expect(ledger.prepareSettlement(binding)).toEqual({ ok: false, code: 'FUNDING_INVARIANT' });
+    expect(ledger.snapshot()).toBe(base);
+    expect(base.pendingEvents).toEqual([h1.evidence.outboxItem]);
   });
 });

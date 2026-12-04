@@ -63,6 +63,8 @@ interface SettlementBindingRecord {
   readonly identity: SettleHandIdentity;
   readonly isCurrent: () => boolean;
   readonly readOwnerReceipt: (receipt: FundingReceipt) => HandCommandReceipt | undefined;
+  readonly predecessor?: TerminalFundingEvidence;
+  committed?: TerminalFundingEvidence;
   originalPlan?: TerminalFundingPlan;
 }
 
@@ -629,15 +631,40 @@ export class ChipLedger {
         adapter: object, port: SettlementPlanReadPort, identity: SettleHandIdentity, isCurrent: () => boolean,
         readOwnerReceipt: (receipt: FundingReceipt) => HandCommandReceipt | undefined,
       ): SettlementBinding | undefined {
-        const escrow = ledger.#cell.current.snapshot.escrows[0];
         if (adapter !== originalAdapter || typeof isCurrent !== 'function' || typeof readOwnerReceipt !== 'function' ||
-            ledger.#settlementBinding || !Object.isFrozen(port) || typeof port?.read !== 'function' ||
-            identity.type !== 'SETTLE_HAND' || identity.challengeId !== challengeId ||
-            escrow?.status !== 'OPEN' || !sameHand(escrow, identity)) return;
-        const capability = Object.freeze({}) as SettlementBinding;
+            !Object.isFrozen(port) || typeof port?.read !== 'function' ||
+            identity.type !== 'SETTLE_HAND' || identity.challengeId !== challengeId) return;
         const { sessionKey, handId } = identity;
-        ledger.#settlementBindings.set(capability, { port, isCurrent, readOwnerReceipt,
-          identity: Object.freeze({ type: 'SETTLE_HAND', challengeId, sessionKey, handId }) });
+        const hand = Object.freeze({ type: 'SETTLE_HAND' as const, challengeId, sessionKey, handId });
+        const base = ledger.#cell.current;
+        const root = base.snapshot;
+        const escrow = root.escrows.find((item) => sameHand(item, hand));
+        if (ledger.#settlementReservation || root.escrows.length !== 1 || escrow?.status !== 'OPEN' ||
+            base.readTransaction(transactionKey(hand))) return;
+        const opening = base.readTransaction(transactionKey({ type: 'OPEN_HAND', challengeId, handId,
+          openingKey: escrow.openingKey }));
+        if (!opening?.receipt.escrow || !sameHand(opening.receipt.escrow, hand)) return;
+        let predecessor: TerminalFundingEvidence | undefined;
+        if (ledger.#settlementBinding) {
+          const prior = ledger.#settlementBindings.get(ledger.#settlementBinding);
+          predecessor = prior?.committed;
+          const registration = root.continuations.find((item) => item.openingTransactionId === opening.transactionId);
+          const boundary = registration?.handBoundaryRef;
+          if (!prior || !predecessor || prior.predecessor || root.continuations.length !== 1 || !boundary ||
+              sameHand(prior.identity, hand) || !sameHand(prior.identity, boundary) ||
+              registration.openingKey !== escrow.openingKey ||
+              escrow.openingKey !== JSON.stringify(['s2-06d-continuation-v1', challengeId, boundary.handSettledEventId]) ||
+              handId !== JSON.stringify(['s2-06d-hand-v1', challengeId, boundary.handSettledEventId]) ||
+              boundary.fundingTransactionId !== predecessor.settlementReceipt.transactionId ||
+              boundary.handSettledEventId !== predecessor.outboxItem.eventId ||
+              boundary.ruleRevision !== predecessor.plan.source.ruleRevision ||
+              base.readTransaction(transactionKey(prior.identity))?.receipt !== predecessor.settlementReceipt ||
+              !root.pendingEvents.includes(predecessor.outboxItem) || opening.receipt.escrow !== escrow ||
+              opening.receipt.expectedLedgerVersion !== predecessor.settlementReceipt.committedLedgerVersion ||
+              opening.receipt.expectedRootRevision !== predecessor.settlementReceipt.committedRootRevision) return;
+        } else if (root.continuations.length !== 0) return;
+        const capability = Object.freeze({}) as SettlementBinding;
+        ledger.#settlementBindings.set(capability, { port, isCurrent, readOwnerReceipt, identity: hand, predecessor });
         ledger.#settlementBinding = capability;
         return capability;
       },
@@ -728,7 +755,8 @@ export class ChipLedger {
       const originalPlan = state.plan;
       if (authority.originalPlan && authority.originalPlan !== originalPlan) return reject('TRANSACTION_CONFLICT');
       authority.originalPlan = originalPlan;
-      const validated = validateSettlementPlan(base.snapshot, originalPlan, authority.identity, key, authority.readOwnerReceipt);
+      const validated = validateSettlementPlan(base.snapshot, originalPlan, authority.identity, key,
+        authority.readOwnerReceipt, authority.predecessor);
       if (!validated.ok) return validated;
       const { plan, identity, normalizedRequest, openingReceipt, actionReceipts, entriesBefore,
         transactionsBefore, idempotencyBefore, accountsBefore, escrowBefore } = validated.value;
@@ -829,10 +857,12 @@ export class ChipLedger {
   publishSettlement(binding: SettlementBinding, candidate: FundingCandidate):
     FundingResult<{ readonly receipt: SettlementFundingReceipt; readonly evidence: TerminalFundingEvidence }> {
     const prepared = this.#settlementCandidates.get(candidate);
-    if (!prepared || !this.#hasSettlementReservation(binding, prepared.reservation)) {
+    const authority = this.#settlementBindings.get(binding);
+    if (!authority || !prepared?.success.ok || !this.#hasSettlementReservation(binding, prepared.reservation)) {
       return reject('STALE_ROOT_REVISION');
     }
     this.#cell.current = prepared.next;
+    authority.committed = prepared.success.value.evidence;
     this.#settlementReservation = undefined;
     this.#settlementCandidates.delete(candidate);
     return prepared.success;

@@ -209,28 +209,43 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
   let blindAmounts: readonly [number, number] | undefined;
   let admittedSession: string | undefined;
   let locked = false;
-  let terminalBound = false;
+  const terminalBindings = new Map<OpeningPlan, BoundTerminalFunding>();
 
   function bindTerminalPlan(this: object, input: {
     readonly identity: HandFundingIdentity;
     readonly planPort: SettlementPlanReadPort;
     readonly readCurrentTerminal: () => CurrentFundingTerminal | undefined;
   }): BoundTerminalFunding | undefined {
-    if (this !== settlement || !persistence || !persistence.hasOwnership() || locked || terminalBound || !activeRuntime) return;
+    if (this !== settlement || !persistence || !persistence.hasOwnership() || locked || !activeRuntime) return;
     const { identity, planPort, readCurrentTerminal } = input;
-    const opening = readOpeningReceipt();
-    if (!opening || opening.escrow.challengeId !== identity.challengeId ||
-        opening.escrow.sessionKey !== identity.sessionKey || opening.escrow.handId !== identity.handId ||
-        !Object.isFrozen(planPort) || planPort.read().status !== 'WAITING') return;
-
     const boundRuntime = activeRuntime;
+    const boundPlan = activePlan;
+    const opening = readOpeningReceiptFor(boundPlan);
+    const owner = opening && ownerReceipts.get(opening);
+    if (!opening || !owner || owner.commandId !== boundPlan.openingKey ||
+        owner.version.sessionKey !== identity.sessionKey || owner.version.handId !== identity.handId ||
+        opening.escrow.challengeId !== identity.challengeId ||
+        opening.escrow.sessionKey !== identity.sessionKey || opening.escrow.handId !== identity.handId ||
+        !Object.isFrozen(planPort) || planPort.read().status !== 'WAITING' ||
+        activeRuntime !== boundRuntime || activePlan !== boundPlan || terminalBindings.has(boundPlan)) return;
+    if (boundPlan !== initialPlan) {
+      const boundary = boundPlan.handBoundaryRef;
+      const prior = terminalBindings.get(initialPlan)?.read();
+      if (!boundary || prior?.status !== 'COMMITTED_UNPUBLISHED' || !continuationCoordinatorRevisions.has(boundPlan) ||
+          continuationPlans.get(boundary.handSettledEventId) !== boundPlan ||
+          prior.receipt.fundingTransactionId !== boundary.fundingTransactionId ||
+          prior.receipt.handSettledEventId !== boundary.handSettledEventId ||
+          boundary.authorityReference !== JSON.stringify(['s2-06d-hand-settled-authority-v1',
+            persistence.databaseInstanceId, boundary.fundingTransactionId, boundary.handSettledEventId])) return;
+    }
+
     let terminal: CurrentFundingTerminal | undefined;
     let plan: TerminalFundingPlan | undefined;
     let originalRoot: LedgerRoot | undefined;
     let mirror: TerminalFundingRead = pending;
 
     function isCurrent(): boolean {
-      if (locked || !persistence?.hasOwnership() || activeRuntime !== boundRuntime ||
+      if (locked || !persistence?.hasOwnership() || activeRuntime !== boundRuntime || activePlan !== boundPlan ||
           admittedSession !== identity.sessionKey || !terminal || !plan || ledger.snapshot() !== originalRoot) return false;
       const current = readCurrentTerminal();
       const state = planPort.read();
@@ -241,7 +256,6 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
     const binding = bindSettlement(adapter, planPort, { ...identity, type: 'SETTLE_HAND' }, isCurrent,
       (receipt) => ownerReceipts.get(receipt));
     if (!binding) return;
-    terminalBound = true;
 
     let attempt: {
       readonly evidence: TerminalFundingEvidence;
@@ -260,7 +274,7 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
         const discarded = ledger.discardSettlement(binding!, previous.candidate);
         mirror = discarded && stillCurrent ? pending : discarded ? staleSource : unavailable;
         if (discarded) attempt = undefined;
-        if (!stillCurrent) locked = true;
+        if (!stillCurrent && activePlan === boundPlan) locked = true;
       } else {
         mirror = unavailable;
       }
@@ -321,7 +335,8 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
           result = unavailable;
         }
         const read = finish(previous, result);
-        if (result.status === 'COMMITTED' || result.status === 'NOT_COMMITTED') inFlight = undefined;
+        if (attempt === previous && result.status === 'COMMITTED' ||
+            !attempt && result.status === 'NOT_COMMITTED') inFlight = undefined;
         return read;
       },
       read(this: BoundTerminalFunding) {
@@ -332,6 +347,7 @@ export function createFundingCommitBridge(challengeId: string, adapter: object, 
       },
       verifyPublication: () => false,
     });
+    terminalBindings.set(boundPlan, authority);
     return authority;
   }
   const settlement = Object.freeze({ bindTerminalPlan });

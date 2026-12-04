@@ -48,7 +48,7 @@ export interface FundingSettlementProbe {
   readonly databaseInstanceId: string;
   readonly transactions: readonly FundingTransactionRecord[];
   readonly settlementTransaction: FundingTransactionRecord;
-  readonly evidence: { readonly fundingTransactionId: string; readonly handKey: string; readonly evidence: unknown };
+  readonly evidence: { readonly fundingTransactionId: string; readonly handKey: string; readonly evidence: TerminalFundingEvidence };
   readonly outbox: {
     readonly eventId: string;
     readonly fundingTransactionId: string;
@@ -61,9 +61,7 @@ export interface FundingSettlementProbe {
   };
 }
 
-type StoredSettlementEvidence = Omit<FundingSettlementProbe['evidence'], 'evidence'> & {
-  readonly evidence: TerminalFundingEvidence;
-};
+type StoredSettlementEvidence = FundingSettlementProbe['evidence'];
 
 type StoredPublication = Omit<FundingPublicationRecord, 'normalizedEvent'> & { readonly normalizedEvent?: string };
 
@@ -73,8 +71,11 @@ export function createFundingSettlementProbe(databaseInstanceId: string, evidenc
   const handKey = JSON.stringify([challengeId, sessionKey, handId]);
   const rows = evidence.transactions.map((transaction): FundingTransactionRecord => {
     const { receipt } = transaction;
+    const scope = receipt.identity.type === 'OPEN_HAND' ? receipt.escrow : receipt.identity;
+    if (!scope || scope.challengeId !== challengeId || ('sessionKey' in scope &&
+        (scope.sessionKey !== sessionKey || scope.handId !== handId))) throw new Error('Foreign funding transaction.');
     return {
-      challengeId, ...('sessionKey' in receipt.identity || receipt.identity.type === 'OPEN_HAND' ? { sessionKey, handId } : {}),
+      challengeId, ...('sessionKey' in scope ? { sessionKey: scope.sessionKey, handId: scope.handId } : {}),
       transactionId: transaction.transactionId, idempotencyKey: transaction.key, kind: receipt.identity.type,
       normalizedPayload: receipt.normalizedRequest, transaction,
       entries: evidence.entries.filter((entry) => entry.transactionId === transaction.transactionId),
@@ -281,7 +282,9 @@ function validOriginalTransaction(
     normalizedRequest.payload[0] === 's2-06d-funding-v1' && normalizedRequest.payload[1] === identity.type &&
     normalizedRequest.payload[2] === key && normalizedRequest.payload[3] === challengeId &&
     exact(entryIds, evidence.transactions[index].receipt.entryIds) &&
-    row.entries.every((entry) => (entry as { challengeId: string }).challengeId === challengeId) &&
+    evidence.entries.filter((entry) => entry.transactionId === transactionId).every((entry) =>
+      entry.challengeId === challengeId && (identity.type === 'INITIALIZE' ? entry.type === 'INITIALIZE' :
+        entry.type !== 'INITIALIZE' && entry.sessionKey === sessionKey && entry.handId === handId)) &&
     exact(evidence.idempotency[index], { key, transactionId, identity, normalizedRequest });
 }
 
@@ -289,9 +292,13 @@ function validArchivedHand(evidence: TerminalFundingEvidence): boolean {
   const { transactions, openingReceipt, actionReceipts, identity, accountsBefore, escrowBefore, plan } = evidence;
   const { challengeId, sessionKey, handId } = identity;
   const { openingReceipt: openingOwner, buyIns, ...opening } = openingReceipt;
+  const marker = opening.normalizedRequest.payload[7];
+  const originalOpening = marker === 'CONTINUATION' ? { ...opening, buyIns } : opening;
   if (transactions[0]?.receipt.identity.type !== 'INITIALIZE' || transactions[1]?.receipt.identity.type !== 'OPEN_HAND' ||
-      transactions.length !== actionReceipts.length + 3 || !exact(opening, transactions[1].receipt) ||
+      (marker !== 'CONTINUATION' && marker !== 'FIRST_HAND') ||
+      transactions.length !== actionReceipts.length + 3 || !exact(originalOpening, transactions[1].receipt) ||
       !requireId(openingOwner?.commandId) || !Array.isArray(buyIns) || !Array.isArray(accountsBefore) ||
+      openingOwner.version.sessionKey !== sessionKey || openingOwner.version.handId !== handId ||
       escrowBefore.status !== 'OPEN' || escrowBefore.challengeId !== challengeId ||
       escrowBefore.sessionKey !== sessionKey || escrowBefore.handId !== handId ||
       plan.schemaVersion !== 1 || plan.source.challengeId !== challengeId ||
@@ -304,6 +311,45 @@ function validArchivedHand(evidence: TerminalFundingEvidence): boolean {
 
 function authorityReference(databaseInstanceId: string, fundingTransactionId: string, eventId: string): string {
   return JSON.stringify(['s2-06d-hand-settled-authority-v1', databaseInstanceId, fundingTransactionId, eventId]);
+}
+
+// The continuation's normalized OPEN identifies the predecessor independently of IDB key order.
+function matchesPredecessor(evidence: TerminalFundingEvidence, previous: TerminalFundingEvidence,
+  publication: FundingPublicationRecord | StoredPublication): boolean {
+  const open = evidence.openingReceipt;
+  const payload = open.normalizedRequest.payload;
+  const prior = previous.settlementReceipt;
+  const { challengeId, sessionKey, handId } = previous.identity;
+  const reference = { challengeId, sessionKey, handId, fundingTransactionId: prior.transactionId,
+    handSettledEventId: prior.handSettledEventId, authorityReference: publication.authorityReference,
+    ruleRevision: prior.source.ruleRevision };
+  if (previous.openingReceipt.normalizedRequest.payload[7] !== 'FIRST_HAND' || payload.length !== 21 ||
+      !exact(payload.slice(7, 15), ['CONTINUATION', challengeId, sessionKey, handId, prior.transactionId,
+        prior.handSettledEventId, publication.authorityReference, prior.source.ruleRevision]) ||
+      evidence.identity.challengeId !== challengeId || evidence.identity.sessionKey === sessionKey ||
+      open.identity.openingKey !== JSON.stringify(['s2-06d-continuation-v1', challengeId, prior.handSettledEventId]) ||
+      open.identity.handId !== JSON.stringify(['s2-06d-hand-v1', challengeId, prior.handSettledEventId]) ||
+      open.expectedRootRevision !== prior.committedRootRevision || open.expectedLedgerVersion !== prior.committedLedgerVersion ||
+      !exact(evidence.transactions.find((row) => row.receipt.identity.type === 'INITIALIZE'),
+        previous.transactions.find((row) => row.receipt.identity.type === 'INITIALIZE')) ||
+      publication.fundingTransactionId !== prior.transactionId || publication.eventId !== prior.handSettledEventId) return false;
+
+  const eligible = prior.accounts.filter((account) => account.playerKind === 'ai' && account.available_u === 0);
+  if (eligible.length !== open.buyIns.length || prior.accounts.length !== open.escrow.players.length ||
+      !exact(payload[19], open.buyIns.map((item) => [item.aiId, item.physicalSeatId, item.amount_u]))) return false;
+  return prior.accounts.every((account) => {
+    const funded = eligible.some(({ playerId }) => playerId === account.playerId);
+    const buy = open.buyIns.find(({ aiId }) => aiId === account.playerId);
+    if (funded !== !!buy || (buy && (buy.amount_u !== account.initial_u || buy.physicalSeatId !== account.physicalSeatId ||
+        !exact(buy.handBoundaryRef, reference) || buy.openingTransactionId !== open.transactionId))) return false;
+    const player = open.escrow.players.find(({ playerId }) => playerId === account.playerId);
+    const paid = open.escrow.paidByPlayer_u.find(({ playerId }) => playerId === account.playerId);
+    const next = open.accounts.find(({ playerId }) => playerId === account.playerId);
+    const injected = buy?.amount_u ?? 0;
+    return player?.physicalSeatId === account.physicalSeatId && player.initial_u === account.available_u + injected &&
+      !!paid && exact(next, { ...account, available_u: player.initial_u - paid.amount_u,
+        totalInjected_u: account.totalInjected_u + injected, buyInCount: account.buyInCount + Number(funded) });
+  });
 }
 
 function validArchive(
@@ -324,12 +370,29 @@ function validArchive(
 
   const transactionsById = new Map(transactions.map((row) => [row.transactionId, row]));
   const outboxById = new Map(outboxRows.map((row) => [row.eventId, row]));
+  const evidenceById = new Map(evidenceRows.map((row) => [row.fundingTransactionId, row.evidence]));
+  const publicationsByEvent = new Map(publications.map((row) => [row.eventId, row]));
+  const firstHands = new Set<string>();
+  const continued = new Set<string>();
   const verifiedTransactions = new Set<string>();
   const verifiedEvents = new Map<string, TerminalFundingEvidence['outboxItem']['event']>();
   for (const stored of evidenceRows) {
     const { evidence } = stored;
     if (evidence.schemaVersion !== 1 || evidence.identity.type !== 'SETTLE_HAND' ||
         !validArchivedHand(evidence)) return false;
+    const opening = evidence.openingReceipt.normalizedRequest.payload;
+    if (opening[7] === 'CONTINUATION') {
+      const previous = requireId(opening[11]) && evidenceById.get(opening[11]);
+      const publication = requireId(opening[12]) && publicationsByEvent.get(opening[12]);
+      const currentPublication = publicationsByEvent.get(evidence.outboxItem.eventId);
+      if (!previous || !publication || continued.has(previous.settlementReceipt.transactionId) ||
+          (currentPublication && currentPublication.publicationOrdinal <= publication.publicationOrdinal) ||
+          !matchesPredecessor(evidence, previous, publication)) return false;
+      continued.add(previous.settlementReceipt.transactionId);
+    } else {
+      if (firstHands.has(evidence.identity.challengeId)) return false;
+      firstHands.add(evidence.identity.challengeId);
+    }
     const probe = createFundingSettlementProbe(meta.databaseInstanceId, evidence);
     const { settlementReceipt: receipt, outboxItem: outbox } = evidence;
     const event = outbox.event;
@@ -480,48 +543,10 @@ function rowState({ record, primary, indexed }: { record: unknown; primary: IDBR
   return exact(record, primary.result) && exact(record, indexed.result) ? 'EXACT' : 'MISMATCH';
 }
 
-function readSharedInitialization(
-  transaction: IDBTransaction,
-  batch: FundingSettlementProbe,
-  initialization: FundingTransactionRecord,
-  finish: (matches: boolean) => void,
-): void {
-  const prefix = `${JSON.stringify([batch.challengeId]).slice(0, -1)},`;
-  const cursorRequest = transaction.objectStore(STORE_EVIDENCE).index('handKey')
-    .openCursor(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
-  cursorRequest.onsuccess = () => {
-    const cursor = cursorRequest.result;
-    if (!cursor) {
-      finish(false);
-      return;
-    }
-    const row = cursor.value as FundingSettlementProbe['evidence'];
-    const original = row.evidence as { readonly transactions?: readonly unknown[]; readonly outboxItem?: unknown } | undefined;
-    if (row.handKey === batch.handKey || !Array.isArray(original?.transactions) ||
-        !original.transactions.some((record) => exact(record, initialization.transaction))) {
-      cursor.continue();
-      return;
-    }
-    const transactionId = row.fundingTransactionId;
-    const settlement = transaction.objectStore(STORE_TRANSACTIONS).get(transactionId);
-    const outbox = transaction.objectStore(STORE_OUTBOX).index('fundingTransactionId').get(transactionId);
-    outbox.onsuccess = () => {
-      const settled = settlement.result as FundingTransactionRecord | undefined;
-      const event = outbox.result as FundingSettlementProbe['outbox'] | undefined;
-      if (settled?.kind === 'SETTLE_HAND' && settled.challengeId === initialization.challengeId &&
-          JSON.stringify([settled.challengeId, settled.sessionKey, settled.handId]) === row.handKey &&
-          event?.fundingTransactionId === transactionId && event.challengeId === settled.challengeId &&
-          event.sessionKey === settled.sessionKey && event.handId === settled.handId &&
-          original.transactions?.some((record) => exact(record, settled.transaction))) {
-        const { planId: _planId, ...outboxItem } = event;
-        if (exact(original.outboxItem, outboxItem)) {
-          finish(true);
-          return;
-        }
-      }
-      cursor.continue();
-    };
-  };
+function absentHand(batch: ReturnType<typeof readBatch>, continuation: boolean): boolean {
+  return batch.history.every((row) => rowState(row) ===
+    (continuation && row.record.kind === 'INITIALIZE' ? 'EXACT' : 'ABSENT')) &&
+    batch.terminal.every((row) => rowState(row) === 'ABSENT');
 }
 
 function strictWrite(db: IDBDatabase, stores: string[]): IDBTransaction {
@@ -636,38 +661,69 @@ export async function openFundingDatabase(
   }
   const databaseInstanceId = meta.databaseInstanceId;
   const activeWrites = new Set<Promise<void>>();
-  const originalAttempts = new Map<string, string>();
+  const originalAttempts = new Map<string, {
+    readonly probe: FundingSettlementProbe;
+    readonly isCurrent: () => boolean;
+    nativeCommitted: boolean;
+  }>();
 
   async function verifyDatabaseIdentity(): Promise<boolean> {
     const current = await readDatabaseMeta();
     return !closed && validMeta(current) && current.databaseInstanceId === databaseInstanceId;
   }
 
-  function verifySettlement(probe: FundingSettlementProbe, endedWrite = false): Promise<SettlementVerificationResult> {
+  function verifySettlement(probe: FundingSettlementProbe): Promise<SettlementVerificationResult> {
     return new Promise((resolve) => {
       try {
-        if (closed || !exactBatchIdentity(probe, databaseInstanceId)) {
+        if (closed || probe.databaseInstanceId !== databaseInstanceId) {
           resolve({ status: 'UNAVAILABLE' });
           return;
         }
-        const previous = originalAttempts.get(probe.settlementTransaction.transactionId);
-        const canConfirmAbsence = endedWrite || (previous !== undefined && previous === canonical(probe));
-        // The overlapping readonly transaction starts after previously created writes finish.
-        const transaction = db.transaction(FINANCE_STORES, 'readonly');
+        const evidence = probe.evidence.evidence;
+        if (!exactBatchIdentity(probe, databaseInstanceId) ||
+            !exact(probe, createFundingSettlementProbe(databaseInstanceId, evidence))) {
+          resolve({ status: 'UNKNOWN' });
+          return;
+        }
+        const opening = evidence.openingReceipt.normalizedRequest.payload;
+        const continuation = opening[7] === 'CONTINUATION';
+        const attempt = originalAttempts.get(probe.settlementTransaction.transactionId);
+        // This overlapping snapshot cannot start until the original queued write has ended.
+        const transaction = db.transaction(continuation ? stores : FINANCE_STORES, 'readonly');
         transaction.onabort = () => resolve({ status: 'UNAVAILABLE' });
-        const { meta: request, history, terminal } = readBatch(transaction, probe);
+        const batch = readBatch(transaction, probe);
+        const archiveRead = continuation ? readPublicationArchive(transaction, databaseInstanceId) : undefined;
         transaction.oncomplete = () => {
-          const current = request.result;
-          if (!validMeta(current) || current.databaseInstanceId !== databaseInstanceId) {
-            resolve({ status: 'UNAVAILABLE' });
-            return;
-          }
-          const states = [...history, ...terminal].map(rowState);
-          if (states.every((state) => state === 'EXACT')) {
-            resolve({ status: 'COMMITTED', databaseInstanceId });
-          } else if (canConfirmAbsence && states.every((state) => state === 'ABSENT')) {
-            resolve({ status: 'NOT_COMMITTED' });
-          } else {
+          try {
+            const current = batch.meta.result;
+            if (closed || !validMeta(current) || current.databaseInstanceId !== databaseInstanceId) {
+              resolve({ status: 'UNAVAILABLE' });
+              return;
+            }
+            if (archiveRead) {
+              const archive = archiveRead.verifiedArchive();
+              if (archive.status !== 'AVAILABLE') {
+                resolve({ status: archive.status });
+                return;
+              }
+              const previous = archive.evidence.find((row) => row.fundingTransactionId === opening[11]);
+              const publication = archive.publications.find((row) => row.eventId === opening[12]);
+              const original = previous && originalAttempts.get(previous.fundingTransactionId);
+              if (!previous || !publication || !matchesPredecessor(evidence, previous.evidence, publication) ||
+                  (original && !exact(previous, original.probe.evidence))) {
+                resolve({ status: 'UNKNOWN' });
+                return;
+              }
+            }
+            if ([...batch.history, ...batch.terminal].every((row) => rowState(row) === 'EXACT')) {
+              resolve({ status: 'COMMITTED', databaseInstanceId });
+            } else if (attempt && !attempt.nativeCommitted && exact(attempt.probe, probe) && absentHand(batch, continuation) &&
+                (!continuation || attempt.isCurrent())) {
+              resolve({ status: 'NOT_COMMITTED' });
+            } else {
+              resolve({ status: 'UNKNOWN' });
+            }
+          } catch {
             resolve({ status: 'UNKNOWN' });
           }
         };
@@ -816,83 +872,80 @@ export async function openFundingDatabase(
     });
   }
 
-  function commitSettlement(evidence: TerminalFundingEvidence, isCurrent: () => boolean): Promise<SettlementCommitResult> {
+  async function commitSettlement(evidence: TerminalFundingEvidence, isCurrent: () => boolean): Promise<SettlementCommitResult> {
+    if (closed || !authorizesTerminalFundingWrite(evidence, databaseInstanceId, isCurrent)) {
+      return { status: 'UNAVAILABLE' };
+    }
+    const probe = createFundingSettlementProbe(databaseInstanceId, evidence);
+    if (!exactBatchIdentity(probe, databaseInstanceId)) return { status: 'UNKNOWN' };
+
+    const transactionId = probe.settlementTransaction.transactionId;
+    const original = originalAttempts.get(transactionId);
+    if (original && !exact(original.probe, probe)) return { status: 'UNKNOWN' };
+
+    const opening = evidence.openingReceipt.normalizedRequest.payload;
+    let predecessor: FundingSettlementProbe | undefined;
+    if (opening[7] === 'CONTINUATION') {
+      predecessor = requireId(opening[11]) ? originalAttempts.get(opening[11])?.probe : undefined;
+      if (!predecessor) return { status: 'UNKNOWN' };
+      const previous = predecessor.evidence.evidence;
+      const authority = await readPublication({ databaseInstanceId, evidence: previous });
+      if (authority.status === 'UNAVAILABLE') return { status: 'UNAVAILABLE' };
+      if (authority.status !== 'PUBLISHED' || !matchesPredecessor(evidence, previous, authority.publication)) {
+        return { status: 'UNKNOWN' };
+      }
+    }
     return new Promise((resolve) => {
-      let probe: FundingSettlementProbe;
       let transaction: IDBTransaction;
       try {
         if (closed || !authorizesTerminalFundingWrite(evidence, databaseInstanceId, isCurrent)) {
           resolve({ status: 'UNAVAILABLE' });
           return;
         }
-        probe = createFundingSettlementProbe(databaseInstanceId, evidence);
-        if (!exactBatchIdentity(probe, databaseInstanceId)) {
-          resolve({ status: 'UNAVAILABLE' });
-          return;
-        }
-        const transactionId = probe.settlementTransaction.transactionId;
-        const payload = canonical(probe);
-        const original = originalAttempts.get(transactionId);
-        if (original !== undefined && original !== payload) {
-          resolve({ status: 'UNKNOWN' });
-          return;
-        }
         transaction = strictWrite(db, FINANCE_STORES);
-        originalAttempts.set(transactionId, payload);
       } catch {
         resolve({ status: 'UNAVAILABLE' });
         return;
       }
 
+      const attempt = { probe, isCurrent, nativeCommitted: original?.nativeCommitted ?? false };
+      originalAttempts.set(transactionId, attempt);
       let writeQueued = false;
       const finished = new Promise<void>((finished) => {
-        transaction.addEventListener('complete', () => finished(), { once: true });
+        transaction.addEventListener('complete', () => {
+          if (writeQueued) attempt.nativeCommitted = true;
+          finished();
+        }, { once: true });
         transaction.addEventListener('abort', () => finished(), { once: true });
       });
       activeWrites.add(finished);
       void finished.then(() => activeWrites.delete(finished));
       transaction.oncomplete = () => {
         if (writeQueued) resolve({ status: 'COMMITTED', databaseInstanceId });
-        else void verifySettlement(probe, true).then(resolve);
+        else void verifySettlement(probe).then(resolve);
       };
-      transaction.onabort = () => { void verifySettlement(probe, true).then(resolve); };
+      transaction.onabort = () => { void verifySettlement(probe).then(resolve); };
       try {
-        const { meta: request, history, terminal, last } = readBatch(transaction, probe);
-        last.onsuccess = () => {
+        // Pin every original H1 primary and unique index key inside the same four-store write as H2.
+        const priorBatch = predecessor && readBatch(transaction, predecessor);
+        const batch = readBatch(transaction, probe);
+        batch.last.onsuccess = () => {
           try {
-            const current = request.result;
-            const histories = history.map(rowState);
-            const end = terminal.map(rowState);
+            const current = batch.meta.result;
             if (!validMeta(current) || current.databaseInstanceId !== databaseInstanceId ||
-                histories.includes('MISMATCH') || end.some((state) => state !== 'ABSENT')) {
+                (priorBatch && ![...priorBatch.history, ...priorBatch.terminal].every((row) => rowState(row) === 'EXACT')) ||
+                !absentHand(batch, !!predecessor) || !isCurrent()) {
               transaction.abort();
               return;
             }
-
-            const write = (historyValid: boolean) => {
-              try {
-                if (!historyValid || !isCurrent()) {
-                  transaction.abort();
-                  return;
-                }
-                const transactions = transaction.objectStore(STORE_TRANSACTIONS);
-                for (const [index, row] of history.entries()) {
-                  if (histories[index] === 'ABSENT') transactions.add(row.record);
-                }
-                transactions.add(probe.settlementTransaction);
-                transaction.objectStore(STORE_EVIDENCE).add(probe.evidence);
-                transaction.objectStore(STORE_OUTBOX).add(probe.outbox);
-                writeQueued = true;
-              } catch {
-                transaction.abort();
-              }
-            };
-            const existing = history.filter((_, index) => histories[index] === 'EXACT');
-            if (!existing.length) write(true);
-            else if (existing.length === 1 && existing[0].record.kind === 'INITIALIZE' &&
-                existing[0].record.sessionKey === undefined && existing[0].record.handId === undefined) {
-              readSharedInitialization(transaction, probe, existing[0].record, write);
-            } else write(false);
+            const transactions = transaction.objectStore(STORE_TRANSACTIONS);
+            for (const { record } of batch.history) {
+              if (!predecessor || record.kind !== 'INITIALIZE') transactions.add(record);
+            }
+            transactions.add(probe.settlementTransaction);
+            transaction.objectStore(STORE_EVIDENCE).add(probe.evidence);
+            transaction.objectStore(STORE_OUTBOX).add(probe.outbox);
+            writeQueued = true;
           } catch {
             transaction.abort();
           }
