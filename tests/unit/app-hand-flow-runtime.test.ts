@@ -2,7 +2,6 @@ import { render, type ComponentProps, type VNode } from 'preact';
 import { expect, it, vi } from 'vitest';
 import { App } from '../../Src/app/App';
 import { createChallengeHandLifecycle } from '../../Src/app/challenge-hand-lifecycle';
-import { HandFlowRuntimeContext } from '../../Src/app/hand-flow-runtime';
 import { createHandFlowRuntimeHost } from '../../Src/domain/hand/HandFlowCoordinator';
 import { createHandFlowTestRuntime, prepareHandFlowFixture } from '../fixtures/hand-flow-fixture';
 
@@ -21,8 +20,7 @@ vi.mock(import('../../Src/app/challenge-hand-lifecycle'), async (importOriginal)
   return { ...actual, createChallengeHandLifecycle: vi.fn(actual.createChallengeHandLifecycle) };
 });
 
-it('R01-A-01 injects the only startup Host and exercises real B2 through the App capability', async () => {
-  const testFunding = createHandFlowTestRuntime();
+it('injects the production start capability without creating a hand at page load', async () => {
   const createHost = vi.mocked(createHandFlowRuntimeHost);
   const createLifecycle = vi.mocked(createChallengeHandLifecycle);
   createHost.mockClear();
@@ -36,19 +34,23 @@ it('R01-A-01 injects the only startup Host and exercises real B2 through the App
   }
 
   expect(getElementById).toHaveBeenCalledExactlyOnceWith('app');
-  expect(createHost).toHaveBeenCalledTimes(1);
-  expect(createLifecycle).toHaveBeenCalledExactlyOnceWith(createHost.mock.results[0].value);
+  expect(createHost).not.toHaveBeenCalled();
+  expect(createLifecycle).not.toHaveBeenCalled();
   expect(render).toHaveBeenCalledTimes(1);
   const [[page, renderRoot]] = vi.mocked(render).mock.calls;
   expect(renderRoot).toBe(root);
   const app = page as VNode<ComponentProps<typeof App>>;
   expect(app.type).toBe(App);
-  const lifecycle = createLifecycle.mock.results[0].value;
-  const provider = App(app.props);
-  expect(provider.type).toBe(HandFlowRuntimeContext.Provider);
-  expect(provider.props.value).toBe(app.props.handFlowRuntime);
-  const facade = app.props.handFlowRuntime;
-  expect(facade).toBe(lifecycle.facade);
+  expect(Object.keys(app.props)).toEqual(['startChallenge']);
+  await expect(app.props.startChallenge({ playerCount: 2, difficultyLevel: 0, seed: 1 }))
+    .rejects.toMatchObject({ code: 'INVALID_CHALLENGE_SELECTION' });
+  expect(createHost).not.toHaveBeenCalled();
+});
+
+it('R01-A-01 exercises real B2 through the C facade', () => {
+  const testFunding = createHandFlowTestRuntime();
+  const lifecycle = createChallengeHandLifecycle(createHandFlowRuntimeHost());
+  const { facade } = lifecycle;
   expect(Object.isFrozen(facade)).toBe(true);
   expect(Object.keys(facade).sort()).toEqual([
     'readEvents', 'readOwnHand', 'readPublic', 'readStatus', 'requestAction', 'requestContinue', 'requestOpenHand',
@@ -84,5 +86,4 @@ it('R01-A-01 injects the only startup Host and exercises real B2 through the App
   expect(facade.requestContinue(started.identity)).toEqual({ ok: false, code: 'PREVIOUS_HAND_NOT_SETTLED' });
   expect(opening).toHaveBeenCalledOnce();
   expect(testFunding.readCommittedBlinds).toHaveBeenCalledOnce();
-  expect(createHost).toHaveBeenCalledTimes(1);
 });

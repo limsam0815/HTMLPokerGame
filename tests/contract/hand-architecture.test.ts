@@ -27,6 +27,7 @@ const terminalRuntime = 'src/app/terminal-settlement-runtime.ts';
 const challengeLifecycle = 'src/app/challenge-hand-lifecycle.ts';
 const appHandRuntime = 'src/app/hand-flow-runtime.ts';
 const appEntry = 'src/main.tsx';
+const productionChallenge = 'src/app/production-challenge.ts';
 const appComponent = 'src/app/app.tsx';
 const appInjectionTest = 'tests/unit/app-hand-flow-runtime.test.ts';
 const terminalRuntimeTest = 'tests/unit/terminal-settlement-runtime.test.ts';
@@ -193,17 +194,18 @@ function allowedEdge(
   if (to === handSession) return from === handCoordinator || (!production && trustedFactoryTests.has(from)) ||
     (typeOnly && [terminalSettlement, terminalRuntime, challengeLifecycle, terminalRuntimeTest, appInjectionTest].includes(from));
   if (to === handCoordinator) {
-    return from === appEntry || (typeOnly && [challengeLifecycle, terminalRuntime, terminalSettlement,
+    return from === appEntry || from === productionChallenge || (typeOnly && [challengeLifecycle, terminalRuntime, terminalSettlement,
       terminalSettlementTest, terminalD01Test].includes(from)) ||
       (!production && (trustedCoordinatorTests.has(from) || from === terminalRuntimeTest));
   }
   if (to === challengeLifecycle) {
-    return from === appEntry || (facadeOnly && [appComponent, appHandRuntime].includes(from)) ||
+    return from === appEntry || from === productionChallenge || (facadeOnly && [appComponent, appHandRuntime].includes(from)) ||
       (!production && ([appInjectionTest, terminalRuntimeTest].includes(from) ||
         (from === fundingOpenActionTest && lifecycleFactoryOnly)));
   }
   if (to === approvedRuleProfile) {
-    return from === challengeLifecycle || (!production && [appInjectionTest, terminalRuntimeTest].includes(from));
+    return from === challengeLifecycle || from === productionChallenge || from === 'src/app/official-challenge-config.ts' ||
+      (!production && [appInjectionTest, terminalRuntimeTest].includes(from));
   }
   if (to === terminalRuntime) return from === challengeLifecycle || (!production && from === terminalRuntimeTest);
   if (to === terminalSettlement) {

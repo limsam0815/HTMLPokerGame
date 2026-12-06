@@ -1,0 +1,4 @@
+# P08 signed production inputs must retain their original line endings.
+Docs/2.正式开发直接看的策划资料/04_AI与难度正式参数/数据/96种正式难度包_V1.0.json -text
+Docs/2.正式开发直接看的策划资料/04_AI与难度正式参数/数据/432条逐AI阵容明细_V1.0.csv -text whitespace=cr-at-eol
+Docs/2.正式开发直接看的策划资料/04_AI与难度正式参数/数据/24种人格智商正式参数_V1.0.json -text

@@ -308,7 +308,7 @@ type RealHost = Parameters<typeof createChallengeHandLifecycle>[0];
 type RealCoordinator = ReturnType<RealHost['createCoordinator']>;
 type CoordinatorOptions = Parameters<RealHost['createCoordinator']>[0];
 type Endpoint = CoordinatorOptions['endpoints'][number];
-type AiEndpoint = Extract<Endpoint, { readonly kind: 'ai' }>;
+type AiEndpoint = Extract<Endpoint, { readonly kind: 'ai'; readonly postMessage: unknown }>;
 type HumanEndpoint = Extract<Endpoint, { readonly kind: 'human' }>;
 type HumanRequest = Parameters<HumanEndpoint['postHumanDecision']>[0];
 type HumanSelection = Parameters<RealCoordinator['submitHuman']>[2];
@@ -627,6 +627,7 @@ it('confines the funding authority imports and call sites to the trusted product
   }
   expect(authorityModules.sort()).toEqual([
     ['Src/app/challenge-funding.ts', 'FundingCommitBridge'],
+    ['Src/app/production-challenge.ts', 'challenge-funding'],
     ['Src/domain/funding/FundingCommitBridge.ts', 'ChipLedger'],
     ['Src/domain/hand/HandFlowCoordinator.ts', 'FundingCommitBridge'],
     ['Src/domain/hand/HandSession.ts', 'FundingCommitBridge'],

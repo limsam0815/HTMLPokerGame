@@ -332,7 +332,8 @@ export function createChallengeHandLifecycle(host: HandFlowRuntimeHost, options:
         const listeners = new WeakMap<
           (event: MessageEvent<unknown>) => void, (event: MessageEvent<unknown>) => void
         >();
-        const endpoints = opening.endpoints.map((endpoint) => endpoint.kind === 'human' ? endpoint : {
+        const endpoints = opening.endpoints.map((endpoint) =>
+          endpoint.kind !== 'ai' || endpoint.availability === 'unavailable' ? endpoint : {
           ...endpoint,
           addMessageListener(listener: (event: MessageEvent<unknown>) => void) {
             const wrapped = (event: MessageEvent<unknown>) => {

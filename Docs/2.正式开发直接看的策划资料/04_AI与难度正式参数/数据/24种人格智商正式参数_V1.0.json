@@ -1,0 +1,1241 @@
+{
+  "schema": "P01-P07-24PROFILES-V1.0",
+  "status": "正式策划校准输入V1.0｜算法/数值待真实仿真与浏览器验收",
+  "rule_authority": "D01 V1.0 已老板批准",
+  "abilities": {
+    "菜鸟": {
+      "model": "coarse_v1",
+      "samples_min": 0,
+      "samples_max": 0,
+      "looks": [],
+      "candidate_cap": 3,
+      "depth": 0,
+      "delta": 1.2,
+      "rho_bb": 4,
+      "temp": 0.42,
+      "range_model": "prior_only",
+      "position_model": "coarse",
+      "prior_lambda": 40
+    },
+    "普通": {
+      "model": "basic_v1",
+      "samples_min": 128,
+      "samples_max": 256,
+      "looks": [
+        128,
+        256
+      ],
+      "candidate_cap": 5,
+      "depth": 1,
+      "delta": 0.75,
+      "rho_bb": 2,
+      "temp": 0.28,
+      "range_model": "public_action_bins",
+      "position_model": "early_middle_late",
+      "prior_lambda": 40
+    },
+    "高手": {
+      "model": "conditional_v1",
+      "samples_min": 400,
+      "samples_max": 800,
+      "looks": [
+        400,
+        800
+      ],
+      "candidate_cap": 7,
+      "depth": 2,
+      "delta": 0.45,
+      "rho_bb": 1,
+      "temp": 0.18,
+      "range_model": "weighted_public",
+      "position_model": "actual_seat_ring",
+      "prior_lambda": 40
+    },
+    "职业": {
+      "model": "selective_tree_v1",
+      "samples_min": 800,
+      "samples_max": 1600,
+      "looks": [
+        800,
+        1200,
+        1600
+      ],
+      "candidate_cap": 9,
+      "depth": 3,
+      "delta": 0.25,
+      "rho_bb": 0.5,
+      "temp": 0.12,
+      "range_model": "weighted_confidence",
+      "position_model": "actual_seat_ring",
+      "prior_lambda": 40
+    }
+  },
+  "profiles": [
+    {
+      "key": "松凶×菜鸟",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "松凶",
+      "intelligence": "菜鸟",
+      "core": "SHARED",
+      "vector": [
+        2,
+        2,
+        1,
+        0,
+        0,
+        0,
+        0
+      ],
+      "ability_ref": "菜鸟",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p1l1r1",
+          "when_all": [
+            "early",
+            "marginal_entry"
+          ],
+          "action_tags_any": [
+            "ENTER"
+          ],
+          "delta": 0.06,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "松凶×普通",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "松凶",
+      "intelligence": "普通",
+      "core": "SHARED",
+      "vector": [
+        2,
+        2,
+        1,
+        0,
+        0,
+        0,
+        0
+      ],
+      "ability_ref": "普通",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p1l2r1",
+          "when_all": [
+            "late",
+            "unopened"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": 0.05,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "松凶×高手",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "松凶",
+      "intelligence": "高手",
+      "core": "SHARED",
+      "vector": [
+        2,
+        2,
+        1,
+        0,
+        0,
+        0,
+        0
+      ],
+      "ability_ref": "高手",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p1l3r1",
+          "when_all": [
+            "range_advantage",
+            "draw"
+          ],
+          "action_tags_any": [
+            "RAISE"
+          ],
+          "delta": 0.07,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "松凶×职业",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "松凶",
+      "intelligence": "职业",
+      "core": "SHARED",
+      "vector": [
+        2,
+        2,
+        1,
+        0,
+        0,
+        0,
+        0
+      ],
+      "ability_ref": "职业",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p1l4r1",
+          "when_all": [
+            "multi_street_pressure",
+            "fold_space"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": 0.09,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "疯狂×菜鸟",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "疯狂",
+      "intelligence": "菜鸟",
+      "core": "SHARED",
+      "vector": [
+        1,
+        2,
+        2,
+        0,
+        1,
+        1,
+        -1
+      ],
+      "ability_ref": "菜鸟",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p2l1r1",
+          "when_all": [
+            "fold_space",
+            "large"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": 0.06,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        },
+        {
+          "id": "p2l1r2",
+          "when_all": [
+            "unsupported_allin"
+          ],
+          "action_tags_any": [
+            "ALLIN"
+          ],
+          "delta": -0.12,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 2,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "疯狂×普通",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "疯狂",
+      "intelligence": "普通",
+      "core": "SHARED",
+      "vector": [
+        1,
+        2,
+        2,
+        0,
+        1,
+        1,
+        -1
+      ],
+      "ability_ref": "普通",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p2l2r1",
+          "when_all": [
+            "high_variance"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": 0.08,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "疯狂×高手",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "疯狂",
+      "intelligence": "高手",
+      "core": "SHARED",
+      "vector": [
+        1,
+        2,
+        2,
+        0,
+        1,
+        1,
+        -1
+      ],
+      "ability_ref": "高手",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p2l3r1",
+          "when_all": [
+            "high_fold",
+            "large"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": 0.1,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        },
+        {
+          "id": "p2l3r2",
+          "when_all": [
+            "no_fold_space"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": -0.08,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 2,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "疯狂×职业",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "疯狂",
+      "intelligence": "职业",
+      "core": "SHARED",
+      "vector": [
+        1,
+        2,
+        2,
+        0,
+        1,
+        1,
+        -1
+      ],
+      "ability_ref": "职业",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p2l4r1",
+          "when_all": [
+            "pressure_value",
+            "large"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": 0.12,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        },
+        {
+          "id": "p2l4r2",
+          "when_all": [
+            "large_loss"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": -0.1,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 2,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "纪律×菜鸟",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "纪律",
+      "intelligence": "菜鸟",
+      "core": "SHARED",
+      "vector": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        2
+      ],
+      "ability_ref": "菜鸟",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p3l1r1",
+          "when_all": [
+            "off_baseline"
+          ],
+          "action_tags_any": [
+            "ANY"
+          ],
+          "delta": -0.1,
+          "mode": "score",
+          "family": "plan",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "纪律×普通",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "纪律",
+      "intelligence": "普通",
+      "core": "SHARED",
+      "vector": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        2
+      ],
+      "ability_ref": "普通",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p3l2r1",
+          "when_all": [
+            "off_baseline"
+          ],
+          "action_tags_any": [
+            "ANY"
+          ],
+          "delta": -0.08,
+          "mode": "score",
+          "family": "plan",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "纪律×高手",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "纪律",
+      "intelligence": "高手",
+      "core": "SHARED",
+      "vector": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        2
+      ],
+      "ability_ref": "高手",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p3l3r1",
+          "when_all": [
+            "contrary_evidence",
+            "old_plan"
+          ],
+          "action_tags_any": [
+            "ANY"
+          ],
+          "delta": -0.08,
+          "mode": "score",
+          "family": "plan",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "纪律×职业",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "纪律",
+      "intelligence": "职业",
+      "core": "SHARED",
+      "vector": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        2
+      ],
+      "ability_ref": "职业",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p3l4r1",
+          "when_all": [
+            "near_ev"
+          ],
+          "action_tags_any": [
+            "ANY"
+          ],
+          "delta": 0.06,
+          "mode": "policy_mix",
+          "family": "plan",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "保守×菜鸟",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "保守",
+      "intelligence": "菜鸟",
+      "core": "SHARED",
+      "vector": [
+        -2,
+        -1,
+        -2,
+        -1,
+        -1,
+        0,
+        1
+      ],
+      "ability_ref": "菜鸟",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p4l1r1",
+          "when_all": [
+            "preflop",
+            "marginal_entry"
+          ],
+          "action_tags_any": [
+            "ENTER"
+          ],
+          "delta": -0.08,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "保守×普通",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "保守",
+      "intelligence": "普通",
+      "core": "SHARED",
+      "vector": [
+        -2,
+        -1,
+        -2,
+        -1,
+        -1,
+        0,
+        1
+      ],
+      "ability_ref": "普通",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p4l2r1",
+          "when_all": [
+            "large_price",
+            "marginal_call"
+          ],
+          "action_tags_any": [
+            "CALL"
+          ],
+          "delta": -0.07,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "保守×高手",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "保守",
+      "intelligence": "高手",
+      "core": "SHARED",
+      "vector": [
+        -2,
+        -1,
+        -2,
+        -1,
+        -1,
+        0,
+        1
+      ],
+      "ability_ref": "高手",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p4l3r1",
+          "when_all": [
+            "strong_value"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": 0.06,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "保守×职业",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "保守",
+      "intelligence": "职业",
+      "core": "SHARED",
+      "vector": [
+        -2,
+        -1,
+        -2,
+        -1,
+        -1,
+        0,
+        1
+      ],
+      "ability_ref": "职业",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p4l4r1",
+          "when_all": [
+            "thin_value"
+          ],
+          "action_tags_any": [
+            "AGGRESSIVE"
+          ],
+          "delta": 0.08,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "娱乐×菜鸟",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "娱乐",
+      "intelligence": "菜鸟",
+      "core": "SHARED",
+      "vector": [
+        1,
+        -1,
+        0,
+        2,
+        1,
+        0,
+        -1
+      ],
+      "ability_ref": "菜鸟",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p5l1r1",
+          "when_all": [
+            "cheap"
+          ],
+          "action_tags_any": [
+            "CALL",
+            "CHECK"
+          ],
+          "delta": 0.1,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "娱乐×普通",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "娱乐",
+      "intelligence": "普通",
+      "core": "SHARED",
+      "vector": [
+        1,
+        -1,
+        0,
+        2,
+        1,
+        0,
+        -1
+      ],
+      "ability_ref": "普通",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p5l2r1",
+          "when_all": [
+            "cheap"
+          ],
+          "action_tags_any": [
+            "CALL",
+            "CHECK"
+          ],
+          "delta": 0.08,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "娱乐×高手",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "娱乐",
+      "intelligence": "高手",
+      "core": "SHARED",
+      "vector": [
+        1,
+        -1,
+        0,
+        2,
+        1,
+        0,
+        -1
+      ],
+      "ability_ref": "高手",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p5l3r1",
+          "when_all": [
+            "cheap",
+            "draw"
+          ],
+          "action_tags_any": [
+            "CALL",
+            "CHECK"
+          ],
+          "delta": 0.06,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "娱乐×职业",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "娱乐",
+      "intelligence": "职业",
+      "core": "SHARED",
+      "vector": [
+        1,
+        -1,
+        0,
+        2,
+        1,
+        0,
+        -1
+      ],
+      "ability_ref": "职业",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p5l4r1",
+          "when_all": [
+            "affordable_path",
+            "draw"
+          ],
+          "action_tags_any": [
+            "CONTINUE"
+          ],
+          "delta": 0.09,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        },
+        {
+          "id": "p5l4r2",
+          "when_all": [
+            "overpriced"
+          ],
+          "action_tags_any": [
+            "CALL"
+          ],
+          "delta": -0.06,
+          "mode": "score",
+          "family": "opportunity",
+          "priority": 2,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "倔强×菜鸟",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "倔强",
+      "intelligence": "菜鸟",
+      "core": "SHARED",
+      "vector": [
+        0,
+        0,
+        1,
+        0,
+        2,
+        2,
+        0
+      ],
+      "ability_ref": "菜鸟",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p6l1r1",
+          "when_all": [
+            "repeated_pressure"
+          ],
+          "action_tags_any": [
+            "CONTINUE"
+          ],
+          "delta": 0.09,
+          "mode": "score",
+          "family": "plan",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "倔强×普通",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "倔强",
+      "intelligence": "普通",
+      "core": "SHARED",
+      "vector": [
+        0,
+        0,
+        1,
+        0,
+        2,
+        2,
+        0
+      ],
+      "ability_ref": "普通",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p6l2r1",
+          "when_all": [
+            "repeated_pressure"
+          ],
+          "action_tags_any": [
+            "CONTINUE"
+          ],
+          "delta": 0.08,
+          "mode": "score",
+          "family": "plan",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "倔强×高手",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "倔强",
+      "intelligence": "高手",
+      "core": "SHARED",
+      "vector": [
+        0,
+        0,
+        1,
+        0,
+        2,
+        2,
+        0
+      ],
+      "ability_ref": "高手",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p6l3r1",
+          "when_all": [
+            "repeated_pressure",
+            "supported_history",
+            "near_ev"
+          ],
+          "action_tags_any": [
+            "CONTINUE"
+          ],
+          "delta": 0.06,
+          "mode": "score",
+          "family": "plan",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "倔强×职业",
+      "revision": "P01-V1.0-calibration-unverified",
+      "personality": "倔强",
+      "intelligence": "职业",
+      "core": "SHARED",
+      "vector": [
+        0,
+        0,
+        1,
+        0,
+        2,
+        2,
+        0
+      ],
+      "ability_ref": "职业",
+      "ability_override": {},
+      "k": 0.1,
+      "base_cap": 0.45,
+      "event_cap": 0.12,
+      "cross_cap": 0.15,
+      "total_contrast_cap": 1.0,
+      "temperature_methodical_factor": 0.15,
+      "rules": [
+        {
+          "id": "p6l4r1",
+          "when_all": [
+            "near_ev",
+            "repeated_pressure"
+          ],
+          "action_tags_any": [
+            "CONTINUE"
+          ],
+          "delta": 0.08,
+          "mode": "score",
+          "family": "plan",
+          "priority": 1,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        },
+        {
+          "id": "p6l4r2",
+          "when_all": [
+            "contrary_evidence",
+            "old_plan"
+          ],
+          "action_tags_any": [
+            "CONTINUE"
+          ],
+          "delta": -0.1,
+          "mode": "score",
+          "family": "plan",
+          "priority": 2,
+          "disabled_when": [
+            "guard_blocked",
+            "stale_token",
+            "model_invalid"
+          ]
+        }
+      ]
+    }
+  ],
+  "source_trace": "C组B-W01 24组合参数候选；由总策划整合为V1.0策划输入；没有声称通过真实AI仿真"
+}

@@ -53,9 +53,14 @@ type WorkerListener = (event: MessageEvent<unknown>) => void;
 export type HandFlowEndpointSpec = EndpointIdentity & (
   | {
     readonly kind: 'ai';
+    readonly availability?: never;
     readonly postMessage: (message: unknown) => void;
     readonly addMessageListener: (listener: WorkerListener) => void;
     readonly removeMessageListener: (listener: WorkerListener) => void;
+  }
+  | {
+    readonly kind: 'ai';
+    readonly availability: 'unavailable';
   }
   | {
     readonly kind: 'human';
@@ -133,6 +138,7 @@ export interface DecisionActionOptions {
 export interface HandFlowStatus {
   readonly health: FlowSnapshot['health'];
   readonly next: FlowSnapshot['next'];
+  readonly currentActorId: FlowSnapshot['betting']['currentActorId'];
   readonly version: VersionStamp;
   readonly cursor: EventCursor;
   readonly hand: PublicHandView;
@@ -253,7 +259,7 @@ function assertEndpointCoverage(seatMap: SeatMap, specs: readonly HandFlowEndpoi
         seen.has(spec.endpoint) || players.has(spec.playerId) || seats.has(spec.seatId)) {
       throw new TypeError('Endpoint specifications must match unique occupied seats.');
     }
-    if (spec.kind === 'ai' && (typeof spec.postMessage !== 'function' ||
+    if (spec.kind === 'ai' && spec.availability !== 'unavailable' && (typeof spec.postMessage !== 'function' ||
         typeof spec.addMessageListener !== 'function' || typeof spec.removeMessageListener !== 'function')) {
       throw new TypeError('AI endpoints require postMessage, addMessageListener and removeMessageListener functions.');
     }
@@ -270,6 +276,7 @@ function statusOf(snapshot: FlowSnapshot): HandFlowStatus {
   return Object.freeze({
     health: snapshot.health,
     next: snapshot.next,
+    currentActorId: snapshot.betting.currentActorId,
     version: snapshot.version,
     cursor: snapshot.cursor,
     hand: snapshot.hand,
@@ -666,7 +673,7 @@ function createHandFlowCoordinator(
 
   function installWorkerListeners(detachListeners: (() => void)[]): void {
     for (const { spec } of endpointRecords) {
-      if (spec.kind !== 'ai') continue;
+      if (spec.kind !== 'ai' || spec.availability === 'unavailable') continue;
       const { endpoint } = spec;
       let attached = true;
       const listener: WorkerListener = (event) => {
@@ -836,7 +843,7 @@ function createHandFlowCoordinator(
         snapshot.betting.currentActorId !== playerId || !presentationReadyCursor ||
         !sameCursor(presentationReadyCursor, snapshot.cursor)) return;
     const endpoint = endpointRecords.find(({ spec }) => spec.playerId === playerId);
-    if (!endpoint) return;
+    if (!endpoint || (endpoint.spec.kind === 'ai' && endpoint.spec.availability === 'unavailable')) return;
     const port = composition.resolveActiveSeatPort(endpoint.spec.endpoint);
     if (!port) return;
     const permit = composition.execution.current(opened.scope)?.permit;
