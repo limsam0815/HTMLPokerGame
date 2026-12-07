@@ -9,6 +9,7 @@ import { createPositionSnapshot } from '../positions/PositionSnapshot';
 import { SeatMap } from '../seat-map/SeatMap';
 import { calculatePotStructure, type PotStructureInput } from '../settlement/SettlementCalculator';
 import { guardRawEvCandidates, sampleGuardedAction } from './ordinary-nlhe-decision';
+import { D0_BOARD_CARD_COUNT, INVALID_D0_CARD_MODEL } from './d0-card-contract';
 
 /** The Worker binds these fields from the verified, exact D0 roster/profile/ability before Ready. */
 export interface D0SeatModel {
@@ -46,7 +47,7 @@ function validatePlayers(seat: D0SeatModel, { requestId, hand, betting }: Worker
   const { positionSnapshot: p, participantIds } = hand;
   if (typeof requestId !== 'string' || !requestId.trim() || typeof hand.handId !== 'string' || !hand.handId.trim() ||
       !isAmount(hand.revision) || hand.viewerId !== seat.playerId || betting.currentActorId !== seat.playerId ||
-      hand.street !== betting.street || !Object.hasOwn(boardSize, hand.street) ||
+      hand.street !== betting.street || !Object.hasOwn(D0_BOARD_CARD_COUNT, hand.street) ||
       p.participantCount !== 2 || p.assignments.length !== 2 || betting.players.length !== 2 ||
       participantIds.length !== 2 || new Set(participantIds).size !== 2 ||
       !betting.players.every((player) => participantIds.includes(player.playerId)) ||
@@ -135,15 +136,29 @@ function legalCandidates(legal: WorkerLegalOptions, actor: WorkerPlayerProjectio
 }
 
 // Approved R02 coarse_v1 heuristic buckets. No equity calibration or world sampling.
-const boardSize = { preflop: 0, flop: 3, turn: 4, river: 5 } as const;
 const postflopEquity = [0.25, 0.45, 0.64, 0.75, 0.84, 0.89, 0.94, 0.98, 0.99] as const;
 
-function equityPrior({ street, ownHoleCards, communityCards }: WorkerHandView): number | undefined {
-  if (!Array.isArray(ownHoleCards) || ownHoleCards.length !== 2 ||
-      !Array.isArray(communityCards) || communityCards.length !== boardSize[street]) return undefined;
+function validateCards(cards: WorkerHandView['communityCards'], count: number, seen: Set<string>): void {
+  if (!Array.isArray(cards) || cards.length !== count || Object.keys(cards).length !== count) {
+    throw new RangeError(INVALID_D0_CARD_MODEL);
+  }
+  for (let index = 0; index < count; index++) {
+    const card = cards[index];
+    if (!Object.hasOwn(cards, index) || !card || typeof card !== 'object' || Array.isArray(card) ||
+        Object.keys(card).length !== 3 || !Object.hasOwn(card, 'rank') || !Object.hasOwn(card, 'suit') ||
+        !Object.hasOwn(card, 'id') || !isValidRank(card.rank) || !isValidSuit(card.suit) ||
+        card.id !== cardKey(card) || seen.has(card.id)) {
+      throw new RangeError(INVALID_D0_CARD_MODEL);
+    }
+    seen.add(card.id);
+  }
+}
+
+function equityPrior({ street, ownHoleCards, communityCards }: WorkerHandView): number {
+  const seen = new Set<string>();
+  validateCards(ownHoleCards, 2, seen);
+  validateCards(communityCards, D0_BOARD_CARD_COUNT[street], seen);
   const known = [...ownHoleCards, ...communityCards];
-  if (!known.every((c) => c && isValidRank(c.rank) && isValidSuit(c.suit) && c.id === cardKey(c)) ||
-      new Set(known.map(cardKey)).size !== known.length) return undefined;
   if (street === 'preflop') {
     const [a, b] = ownHoleCards;
     const pair = a.rank === b.rank;
@@ -173,9 +188,6 @@ export function analyzeD0Decision(seat: D0SeatModel, request: WorkerDecisionRequ
   const { hand, betting, legal } = request;
   const actions = legalCandidates(legal, actor, opponent, betting.currentBetTo_u, seat.bigBlind_u);
   const equity = equityPrior(hand);
-  if (equity === undefined) {
-    return { kind: 'invalid-card-model' as const, selection: actions[0] }; // validated CHECK or FOLD, no scoring.
-  }
   const foldPrior = hand.positionSnapshot.buttonPlayerId === actor.playerId ? 0.25 : 0.20;
   const raw = actions.map((selection) => {
     const { actionType } = selection;
@@ -219,7 +231,6 @@ export function analyzeD0Decision(seat: D0SeatModel, request: WorkerDecisionRequ
 
 export function selectD0Action(seat: D0SeatModel, request: WorkerDecisionRequest, random: RandomSource): WorkerActionSelection {
   const decision = analyzeD0Decision(seat, request);
-  if (decision.kind === 'invalid-card-model') return decision.selection;
   return sampleGuardedAction(decision.guarded, ({ action }) => decision.preference(action),
     seat.ability.temp, random).selection;
 }

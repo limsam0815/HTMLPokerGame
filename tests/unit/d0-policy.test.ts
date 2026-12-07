@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { analyzeD0Decision, d0Offset, publicScaleForActor, selectD0Action, type D0SeatModel } from '../../Src/domain/ai/d0-policy';
+import {
+  analyzeD0Decision, d0Offset, publicScaleForActor, selectD0Action, type D0SeatModel,
+} from '../../Src/domain/ai/d0-policy';
+import { INVALID_D0_CARD_MODEL } from '../../Src/domain/ai/d0-card-contract';
 import * as ordinary from '../../Src/domain/ai/ordinary-nlhe-decision';
 import { createBettingRound, legalEnvelopeFor, type BettingStreet } from '../../Src/domain/betting';
 import { Card, isValidRank, type Suit } from '../../Src/domain/cards/Card';
@@ -205,13 +208,37 @@ describe('W02 D0 zero-sample model, raw EV guard and guarded style', () => {
     }
   });
 
-  it('marks invalid cards as a model fallback only after validating the actor, pot and legal envelope', () => {
-    const random = { nextInt: vi.fn(() => { throw new Error('fallback must not sample'); }) };
-    for (const [r, actionType] of [[request({ own: 'Ac' }), 'fold'], [request({ own: 'Ac Ac', s: 2 }), 'check']] as const) {
-      expect(analyzeD0Decision(seat, r)).toEqual({ kind: 'invalid-card-model', selection: { actionType } });
-      expect(selectD0Action(seat, r, random)).toEqual({ actionType });
+  it.each([
+    { problem: 'missing own card on a paid turn', ownHoleCards: cards('Ad') },
+    { problem: 'duplicated own card', ownHoleCards: cards('Ad Ad') },
+    { problem: 'own and community card overlap', ownHoleCards: cards('2d Qs') },
+    { problem: 'duplicated community card', communityCards: cards('2d 2d 6c') },
+    { problem: 'invalid rank', ownHoleCards: [cards('Ad')[0], { rank: 15, suit: 'clubs', id: '15:clubs' }] },
+    { problem: 'invalid suit', communityCards: [...cards('2d 3s'), { rank: 4, suit: 'blue', id: '4:blue' }] },
+    { problem: 'conflicting face id', ownHoleCards: [cards('Ac')[0], { rank: 13, suit: 'clubs', id: '14:clubs' }] },
+    { problem: 'missing id', communityCards: [...cards('2d 3s'), { rank: 4, suit: 'clubs' }] },
+    { problem: 'unknown card field', ownHoleCards: [cards('Ad')[0], { ...cards('Ac')[0], extra: true }] },
+    { problem: 'null card', ownHoleCards: [cards('Ad')[0], null] },
+    { problem: 'non-array hand', ownHoleCards: 'Ad Ac' },
+    { problem: 'absent board', communityCards: undefined },
+    { problem: 'sparse hand', ownHoleCards: new Array(2) },
+    { problem: 'sparse board', communityCards: new Array(3) },
+    { problem: 'short flop', communityCards: cards('2d 3s') },
+    { problem: 'extra turn card on flop', communityCards: cards('2d 3s 6c 9d') },
+  ])('rejects $problem without a selection or a strategy draw', ({ problem, ...cardFields }) => {
+    const nextInt = vi.fn(() => { throw new Error('Unexpected strategy draw'); });
+    for (const s of [0, 2]) { // One turn faces a bet, the other allows a free check.
+      const r = request({ street: 'flop', board: '2d 3s 6c', s, t: 2 });
+      const corrupted = { ...r, hand: { ...r.hand, ...cardFields } } as unknown as WorkerDecisionRequest;
+      expect(() => analyzeD0Decision(seat, corrupted)).toThrow(new RangeError(INVALID_D0_CARD_MODEL));
+      expect(() => selectD0Action(seat, corrupted, { nextInt })).toThrow(new RangeError(INVALID_D0_CARD_MODEL));
     }
-    const r = request({ own: 'Ac' });
+    expect(nextInt).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid actor, pot or legal envelope before sampling', () => {
+    const random = { nextInt: vi.fn(() => { throw new Error('Unexpected sample'); }) };
+    const r = request();
     const [a, b] = r.betting.players;
     for (const corrupt of [
       { ...r, hand: { ...r.hand, viewerId: 'human' } },

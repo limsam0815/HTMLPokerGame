@@ -3,6 +3,7 @@ import {
   type HumanDecisionRequest, type TableActionSelection,
 } from '../domain/hand/HandFlowCoordinator';
 import { isProjectedWorkerDecisionRequest } from '../domain/hand/HandWorkerBridge';
+import { INVALID_D0_CARD_MODEL } from '../domain/ai/d0-card-contract';
 import type { LedgerRoot } from '../domain/funding/FundingTypes';
 import { createPositionSnapshot, selectInitialButton } from '../domain/positions';
 import { WebCryptoRandomSource } from '../domain/random/WebCryptoRandomSource';
@@ -50,7 +51,7 @@ async function openChallenge(selection: ReturnType<typeof readOfficialChallengeS
     workers.dispose();
   };
   const endpoints: HandFlowEndpointSpec[] = workers.endpoints.map((endpoint) => {
-    endpoint.addFailureListener(({ code }) => failDecision(code));
+    endpoint.addFailureListener(({ code, diagnostic }) => failDecision(diagnostic ?? code));
     return {
       ...endpoint,
       postMessage(request: unknown) {
@@ -81,7 +82,8 @@ async function openChallenge(selection: ReturnType<typeof readOfficialChallengeS
           ...options,
           onFailure(failure) {
             if (failure.kind === 'endpoint' &&
-                (failure.code === 'WORKER_POST_FAILED' || failure.code === 'PUBLIC_HISTORY_UNAVAILABLE')) {
+                (failure.code === 'WORKER_POST_FAILED' || failure.code === 'PUBLIC_HISTORY_UNAVAILABLE' ||
+                 failure.code === INVALID_D0_CARD_MODEL)) {
               failDecision(failure.code);
             }
             options.onFailure?.(failure);
@@ -175,8 +177,11 @@ async function openChallenge(selection: ReturnType<typeof readOfficialChallengeS
       },
     });
     const first = challenge.read();
-    if (first.workerFailure) throw new ChallengeStartError(first.workerFailure, false);
-    if (first.phase !== 'WAITING' || first.next !== 'AwaitAction' || first.ownHoleCards.length !== 2 ||
+    if (first.workerFailure && first.workerFailure !== INVALID_D0_CARD_MODEL) {
+      throw new ChallengeStartError(first.workerFailure, false);
+    }
+    if ((first.phase !== 'WAITING' && first.workerFailure !== INVALID_D0_CARD_MODEL) ||
+        first.next !== 'AwaitAction' || first.ownHoleCards.length !== 2 ||
         first.currentActorId === null || first.currentActorId === undefined) {
       throw new Error('First hand is not awaiting action.');
     }

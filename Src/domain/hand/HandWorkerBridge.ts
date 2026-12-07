@@ -1,5 +1,6 @@
 import type { BettingStreet, LegalEnvelope } from '../betting';
 import type { Card } from '../cards';
+import { D0_BOARD_CARD_COUNT, INVALID_D0_CARD_MODEL } from '../ai/d0-card-contract';
 import type { PositionSnapshot } from '../positions';
 import type { PlayerId } from '../seat-map';
 import type { PlayerHandView } from './HandTypes';
@@ -86,12 +87,17 @@ function copyRange(range: LegalEnvelope['betTargetRange']): LegalEnvelope['betTa
   return range === null ? null : Object.freeze({ minTo_u: range.minTo_u, maxTo_u: range.maxTo_u });
 }
 
-function projectCard({ rank, suit, id }: Card): WorkerCard {
+function projectCard(card: Card): WorkerCard {
+  if (!card || typeof card !== 'object' || Array.isArray(card)) {
+    throw new RangeError(INVALID_D0_CARD_MODEL);
+  }
+  const { rank, suit, id } = card;
   return Object.freeze({ rank, suit, id });
 }
 
-function projectHoleCards([first, second]: PlayerHandView['ownHoleCards']): WorkerHoleCards {
-  return Object.freeze([projectCard(first), projectCard(second)]);
+function projectHoleCards(cards: PlayerHandView['ownHoleCards']): WorkerHoleCards {
+  if (!Array.isArray(cards) || cards.length !== 2) throw new RangeError(INVALID_D0_CARD_MODEL);
+  return Object.freeze([projectCard(cards[0]), projectCard(cards[1])]);
 }
 
 function projectPositions(position: PositionSnapshot): WorkerPositionSnapshot {
@@ -126,6 +132,9 @@ function projectDecisionRequest(
       view.street !== betting.street ||
       !betting.players.some(({ playerId }) => playerId === view.viewerId)) {
     throw new TypeError('Worker decision inputs do not identify the routed player.');
+  }
+  if (!Array.isArray(view.communityCards) || view.communityCards.length !== D0_BOARD_CARD_COUNT[view.street]) {
+    throw new RangeError(INVALID_D0_CARD_MODEL);
   }
 
   const hand: WorkerHandView = Object.freeze({

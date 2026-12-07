@@ -35,7 +35,8 @@ const project: (id: string, view: Parameters<typeof createWorkerDecisionRequest>
   legal: Parameters<typeof createWorkerDecisionRequest>[2], betting: Parameters<typeof createWorkerDecisionRequest>[3],
   events: readonly never[]) => WorkerDecisionRequest = createWorkerDecisionRequest;
 
-function request(id: string, withReveals = false) {
+function request(id: string, withReveals = false, cards: Partial<Pick<Parameters<typeof project>[1],
+  'ownHoleCards' | 'communityCards'>> = {}) {
   const { playerId } = selectedSeat();
   const positionSnapshot = createPositionSnapshot(config.seatMap, playerId);
   const handId = 'factory-hand';
@@ -48,7 +49,7 @@ function request(id: string, withReveals = false) {
   return project(id, { handId, revision: 1, street: 'preflop', positionSnapshot,
     participantIds: positionSnapshot.clockwisePlayerIds, communityCards: [], viewerId: playerId,
     ownHoleCards: [new Card(14, 'spades'), new Card(14, 'hearts')], revealedPlayerIds: withReveals ? ['human'] : [],
-    revealedHoleCards: withReveals ? [{ playerId: 'human', cards: opponent }] : [],
+    revealedHoleCards: withReveals ? [{ playerId: 'human', cards: opponent }] : [], ...cards,
   }, legalEnvelopeFor(state, playerId)!, state, []);
 }
 
@@ -77,7 +78,7 @@ describe('D0 policy binding to the signed official sources', () => {
   });
 });
 
-type TransportListener = (event: { data?: unknown; currentTarget: MockTransport; isTrusted: boolean }) => void;
+type TransportListener = (event: { data?: unknown; message?: string; currentTarget: MockTransport; isTrusted: boolean }) => void;
 class MockTransport {
   static latest: MockTransport;
   readonly posts: unknown[] = [];
@@ -89,7 +90,8 @@ class MockTransport {
   removeEventListener(type: string) { this.listeners.delete(type); }
   terminate() { this.terminated = true; }
   emit(type: string, data?: unknown, isTrusted = true) {
-    this.listeners.get(type)?.({ data, isTrusted, currentTarget: this });
+    const message = type === 'error' && typeof data === 'string' ? data : undefined;
+    this.listeners.get(type)?.({ data, message, isTrusted, currentTarget: this });
   }
 }
 const timers = new Map<number, { cb: () => void; ms: number }>();
@@ -196,5 +198,43 @@ describe('production endpoint protocol with simulated transport events', () => {
     expect(() => endpoint.postMessage(invalid)).toThrow('Invalid private decision view');
     expect(MockTransport.latest.posts).toHaveLength(1);
     expect(MockTransport.latest.terminated).toBe(true);
+  });
+
+  it('rejects malformed hole cards and future public cards before creating a transport DTO', async () => {
+    const group = await connect();
+    const [endpoint] = group.endpoints;
+    const a = new Card(14, 'spades'), b = new Card(14, 'hearts'), c = new Card(8, 'spades');
+    for (const invalid of [[a], [a, b, c], [a, null]]) {
+      const ownHoleCards = invalid as unknown as Parameters<typeof project>[1]['ownHoleCards'];
+      expect(() => endpoint.postMessage(request('invalid-hole', false, { ownHoleCards })))
+        .toThrow('INVALID_D0_CARD_MODEL');
+    }
+    expect(() => endpoint.postMessage(request('future', false, { communityCards: [c] })))
+      .toThrow('INVALID_D0_CARD_MODEL');
+    expect(MockTransport.latest.posts).toHaveLength(1);
+    group.dispose();
+  });
+
+  it('retains the card failure from a native Worker error and ignores later replies', async () => {
+    const group = await connect();
+    const [endpoint] = group.endpoints;
+    const failed = vi.fn();
+    const received = vi.fn();
+    endpoint.addFailureListener(failed);
+    endpoint.addMessageListener(received);
+    endpoint.postMessage(request('bad-model'));
+    const message = 'Uncaught RangeError: INVALID_D0_CARD_MODEL';
+    MockTransport.latest.emit('error', message, false);
+    expect(failed).not.toHaveBeenCalled();
+    MockTransport.latest.emit('error', message);
+    MockTransport.latest.emit('message', { requestId: 'bad-model', selection: { actionType: 'call' } });
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(failed.mock.calls[0][0]).toMatchObject({ code: 'WORKER_ERROR', diagnostic: 'INVALID_D0_CARD_MODEL',
+      requestId: 'bad-model' });
+    const late = vi.fn();
+    endpoint.addFailureListener(late);
+    expect(late.mock.calls).toEqual(failed.mock.calls);
+    expect(received).not.toHaveBeenCalled();
+    expect(timers.size).toBe(0);
   });
 });

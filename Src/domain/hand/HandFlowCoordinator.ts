@@ -1,4 +1,5 @@
 import type { BettingActionType, BettingStreet } from '../betting';
+import { INVALID_D0_CARD_MODEL } from '../ai/d0-card-contract';
 import { getFundingCommitBridge } from '../funding/FundingCommitBridge';
 import { calculatePotStructure, SettlementError } from '../settlement';
 import type { PlayerId, PhysicalSeatId, SeatMap } from '../seat-map';
@@ -870,7 +871,12 @@ function createHandFlowCoordinator(
     if (endpoint.spec.kind === 'ai') {
       try {
         endpoint.spec.postMessage(createWorkerDecisionRequest(requestId, view.value, decision.envelope, snapshot.betting));
-      } catch {
+      } catch (error) {
+        if (error instanceof RangeError && error.message === INVALID_D0_CARD_MODEL) {
+          removePending(pending);
+          reportFailure('endpoint', INVALID_D0_CARD_MODEL);
+          return;
+        }
         removePending(pending);
         reportFailure('endpoint', 'WORKER_POST_FAILED');
       }

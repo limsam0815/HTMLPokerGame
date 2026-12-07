@@ -1,3 +1,4 @@
+import { D0_BOARD_CARD_COUNT, INVALID_D0_CARD_MODEL } from '../domain/ai/d0-card-contract';
 import {
   isProjectedWorkerDecisionRequest, parseWorkerActionReply, type WorkerActionSelection,
   type WorkerDecisionRequest, type WorkerLegalOptions,
@@ -6,9 +7,11 @@ import { isOfficialChallengeConfig, type OfficialAIRosterEntry, type OfficialCha
 
 type WorkerMessageListener = (event: MessageEvent<unknown>) => void;
 type FailureCode = 'WORKER_ERROR' | 'WORKER_MESSAGE_ERROR' | 'WORKER_TIMEOUT' | 'WORKER_TERMINATED' | 'WORKER_POST_FAILED';
-type WorkerEndpointFailureListener = (failure: {
+interface WorkerEndpointFailure {
   readonly endpoint: object; readonly code: FailureCode; readonly requestId?: string;
-}) => void;
+  readonly diagnostic?: typeof INVALID_D0_CARD_MODEL;
+}
+type WorkerEndpointFailureListener = (failure: WorkerEndpointFailure) => void;
 
 interface ProductionAIEndpoint {
   readonly kind: 'ai';
@@ -50,7 +53,7 @@ function startWorker(ai: OfficialAIRosterEntry, config: OfficialChallengeConfig,
   const messages = new Set<WorkerMessageListener>();
   const failures = new Set<WorkerEndpointFailureListener>();
   let initialized = false;
-  let stopped: FailureCode | undefined;
+  let stopped: WorkerEndpointFailure | undefined;
   let pending: WorkerDecisionRequest | undefined;
   const dispatched = new Set<string>();
   let timer: number | undefined;
@@ -59,9 +62,11 @@ function startWorker(ai: OfficialAIRosterEntry, config: OfficialChallengeConfig,
   const ready = new Promise<void>((resolve, reject) => { confirmReady = resolve; rejectReady = reject; });
 
   let retired = false;
-  function stop(code: FailureCode, requestId?: string, detail?: string): void {
+  function stop(code: FailureCode, requestId?: string, detail?: string, diagnostic?: typeof INVALID_D0_CARD_MODEL): void {
     if (stopped) return;
-    stopped = code;
+    const failure = Object.freeze({ endpoint: worker, code, ...(requestId === undefined ? {} : { requestId }),
+      ...(diagnostic === undefined ? {} : { diagnostic }) });
+    stopped = failure;
     window.clearTimeout(timer);
     pending = undefined;
     worker.removeEventListener('message', receive);
@@ -74,13 +79,18 @@ function startWorker(ai: OfficialAIRosterEntry, config: OfficialChallengeConfig,
     const reason = new Error([code, ai.aiId, detail].filter(Boolean).join(': '));
     if (!initialized) rejectReady(reason);
     if (retired) return;
-    const failure = Object.freeze({ endpoint: worker, code, ...(requestId === undefined ? {} : { requestId }) });
     for (const notify of listeners) {
       try { notify(failure); } catch (error) { globalThis.reportError(error); }
     }
   }
 
-  function onError(event: ErrorEvent): void { stop('WORKER_ERROR', undefined, event.message); }
+  function onError(event: ErrorEvent): void {
+    if (!event.isTrusted || event.currentTarget !== worker) return;
+    // Same-origin Worker ErrorEvent.message can include the browser's uncaught-exception prefix.
+    const message = event.message?.replace(/^(?:Uncaught )?(?:(?:RangeError|Error): )?/, '');
+    const diagnostic = pending && message === INVALID_D0_CARD_MODEL ? INVALID_D0_CARD_MODEL : undefined;
+    stop('WORKER_ERROR', pending?.requestId, event.message, diagnostic);
+  }
   function onMessageError(): void { stop('WORKER_MESSAGE_ERROR'); }
 
   function receive(event: MessageEvent<unknown>): void {
@@ -113,15 +123,20 @@ function startWorker(ai: OfficialAIRosterEntry, config: OfficialChallengeConfig,
   const endpoint = Object.freeze<ProductionAIEndpoint>({
     kind: 'ai', playerId: ai.aiId, seatId: ai.seatId, endpoint: worker,
     postMessage(request) {
-      if (stopped || !initialized) throw new Error(stopped ?? 'Worker is not ready.');
+      if (stopped || !initialized) throw new Error(stopped?.diagnostic ?? stopped?.code ?? 'Worker is not ready.');
       if (!isProjectedWorkerDecisionRequest(request) || request.hand.viewerId !== ai.aiId ||
           request.betting.currentActorId !== ai.aiId || request.hand.revealedPlayerIds.length ||
-          request.hand.revealedHoleCards.length || request.hand.ownHoleCards.length !== 2 ||
-          request.hand.communityCards.length !== ({ preflop: 0, flop: 3, turn: 4, river: 5 })[request.hand.street]) {
+          request.hand.revealedHoleCards.length) {
         stop('WORKER_POST_FAILED');
         throw new TypeError('Invalid private decision view.');
       }
       const requestId = request.requestId;
+      if (!Array.isArray(request.hand.ownHoleCards) || request.hand.ownHoleCards.length !== 2 ||
+          !Array.isArray(request.hand.communityCards) ||
+          request.hand.communityCards.length !== D0_BOARD_CARD_COUNT[request.hand.street]) {
+        stop('WORKER_POST_FAILED', requestId, undefined, INVALID_D0_CARD_MODEL);
+        throw new RangeError(INVALID_D0_CARD_MODEL);
+      }
       if (dispatched.has(requestId)) return;
       dispatched.add(requestId);
       window.clearTimeout(timer);
@@ -141,7 +156,7 @@ function startWorker(ai: OfficialAIRosterEntry, config: OfficialChallengeConfig,
     addFailureListener(listener) {
       // A Worker may have died between ready and B2 subscribing for the next hand.
       if (retired) return;
-      if (stopped) listener(Object.freeze({ endpoint: worker, code: stopped }));
+      if (stopped) listener(stopped);
       else failures.add(listener);
     },
     removeFailureListener(listener) { failures.delete(listener); },
