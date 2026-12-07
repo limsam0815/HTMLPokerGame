@@ -115,7 +115,7 @@ function projectPositions(position: PositionSnapshot): WorkerPositionSnapshot {
   });
 }
 
-export function createWorkerDecisionRequest(
+function projectDecisionRequest(
   requestId: string,
   view: PlayerHandView,
   legal: LegalEnvelope,
@@ -206,4 +206,17 @@ export function parseWorkerActionReply(expectedRequestId: string, input: unknown
       ...(targetAction ? { targetTo_u: selection.targetTo_u as number } : {}),
     }),
   }) });
+}
+
+// Keep the authority to send a decision in the host realm. The Worker receives only the cloned DTO.
+const issuedRequests = new WeakSet<WorkerDecisionRequest>();
+
+export function createWorkerDecisionRequest(...args: Parameters<typeof projectDecisionRequest>): WorkerDecisionRequest {
+  const request = projectDecisionRequest(...args);
+  issuedRequests.add(request);
+  return request;
+}
+
+export function isProjectedWorkerDecisionRequest(input: unknown): input is WorkerDecisionRequest {
+  return typeof input === 'object' && input !== null && issuedRequests.has(input as WorkerDecisionRequest);
 }

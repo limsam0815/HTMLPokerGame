@@ -1,11 +1,16 @@
 import {
-  createHandFlowRuntimeHost, type HandFlowCoordinator, type HandFlowEndpointSpec, type HumanDecisionRequest,
+  createHandFlowRuntimeHost, type HandFlowCoordinator, type HandFlowEndpointSpec,
+  type HumanDecisionRequest, type TableActionSelection,
 } from '../domain/hand/HandFlowCoordinator';
+import { isProjectedWorkerDecisionRequest } from '../domain/hand/HandWorkerBridge';
+import type { LedgerRoot } from '../domain/funding/FundingTypes';
 import { createPositionSnapshot, selectInitialButton } from '../domain/positions';
 import { WebCryptoRandomSource } from '../domain/random/WebCryptoRandomSource';
 import { createPersistentChallengeFunding } from './challenge-funding';
 import { createChallengeHandLifecycle } from './challenge-hand-lifecycle';
 import { loadOfficialChallengeConfig, readOfficialChallengeSelection } from './official-challenge-config';
+import { createProductionAiEndpoints } from './production-ai-endpoints';
+import { matchesDecisionFunding } from './ai-decision-funding';
 
 export class ChallengeStartError extends Error {
   constructor(readonly code: string, readonly retryable = true) {
@@ -30,24 +35,61 @@ async function openChallenge(selection: ReturnType<typeof readOfficialChallengeS
       throw new ChallengeStartError('CHALLENGE_RANDOM_UNAVAILABLE');
     }
   })();
-  let decision: HumanDecisionRequest | undefined;
-  const endpoints: HandFlowEndpointSpec[] = seatMap.assignments.map(({ playerId, physicalSeatId, kind }) => {
-    const identity = { playerId, seatId: physicalSeatId, endpoint: Object.freeze({}) };
-    return kind === 'ai'
-      ? Object.freeze({ ...identity, kind, availability: 'unavailable' })
-      : Object.freeze({ ...identity, kind, postHumanDecision(request: HumanDecisionRequest) { decision = request; } });
+  // Ready must precede opening the ledger or posting the first blinds.
+  const workers = await createProductionAiEndpoints(config).catch(() => {
+    throw new ChallengeStartError('AI_WORKER_START_FAILED');
   });
+  let decision: HumanDecisionRequest | undefined;
+  let coordinator: HandFlowCoordinator | undefined;
+  let readFunding: (() => LedgerRoot) | undefined;
+  let workerFailure: string | undefined;
+  const failDecision = (code: string) => {
+    if (workerFailure) return;
+    workerFailure = code;
+    coordinator?.lifecycle.revokeHand();
+    workers.dispose();
+  };
+  const endpoints: HandFlowEndpointSpec[] = workers.endpoints.map((endpoint) => {
+    endpoint.addFailureListener(({ code }) => failDecision(code));
+    return {
+      ...endpoint,
+      postMessage(request: unknown) {
+        try {
+          if (!isProjectedWorkerDecisionRequest(request) || !readFunding ||
+              !matchesDecisionFunding(request, readFunding(), challengeId)) throw new Error('AI_FUNDING_VIEW_MISMATCH');
+        } catch (error) {
+          failDecision('AI_FUNDING_VIEW_MISMATCH');
+          throw error;
+        }
+        endpoint.postMessage(request);
+      },
+    };
+  });
+  const human = seatMap.assignments.find(({ playerId }) => playerId === humanPlayerId)!;
+  endpoints.push({ kind: 'human', playerId: humanPlayerId, seatId: human.physicalSeatId,
+    endpoint: Object.freeze({}), postHumanDecision(request) { decision = request; } });
   const aiInitialStacks_u = Object.freeze(Object.fromEntries(
     config.roster.map(({ aiId }) => [aiId, economy.ai_initial_stack_u]),
   ));
   const rosterById = new Map(config.roster.map((entry) => [entry.aiId, entry]));
   const startingStacks = Object.freeze({ ...aiInitialStacks_u, [humanPlayerId]: economy.player_initial_stack_u });
   const handHost = createHandFlowRuntimeHost();
-  let coordinator: HandFlowCoordinator | undefined;
   const funding = await createPersistentChallengeFunding({
     host: {
       createCoordinator(options: Parameters<typeof handHost.createCoordinator>[0]) {
-        coordinator = handHost.createCoordinator(options);
+        coordinator = handHost.createCoordinator({
+          ...options,
+          onFailure(failure) {
+            if (failure.kind === 'endpoint' &&
+                (failure.code === 'WORKER_POST_FAILED' || failure.code === 'PUBLIC_HISTORY_UNAVAILABLE')) {
+              failDecision(failure.code);
+            }
+            options.onFailure?.(failure);
+          },
+          requestTerminal(handoff) {
+            try { options.requestTerminal?.(handoff); } finally { workers.retireAfterHand(); }
+          },
+        });
         return coordinator;
       },
     },
@@ -58,12 +100,15 @@ async function openChallenge(selection: ReturnType<typeof readOfficialChallengeS
     openingKey: challengeId + '/opening/1', handId: challengeId + '/hand/1',
     randomSource: new WebCryptoRandomSource(),
   }).catch(() => {
+    workers.dispose();
     throw new ChallengeStartError('FUNDING_START_FAILED');
   });
 
+  readFunding = funding.readFunding;
   const { facade } = funding;
   let openingAccepted = false;
   try {
+    if (workerFailure) throw new ChallengeStartError(workerFailure);
     const opened = facade.requestOpenHand();
     if (!opened.ok) {
       // Admission failure may follow a joint commit. The same start must stay closed in that case.
@@ -83,11 +128,14 @@ async function openChallenge(selection: ReturnType<typeof readOfficialChallengeS
       if (!escrow || !lifecycle) throw new Error('Missing authoritative hand state.');
       const { hand, next, currentActorId } = handStatus;
       const { buttonPlayerId, assignments } = hand.positionSnapshot;
+      const phase = workerFailure ? 'FROZEN' : lifecycle.phase;
+      const humanDecision = phase === 'WAITING' && next === 'AwaitAction' && currentActorId === humanPlayerId
+        ? decision : undefined;
       return {
         identity, playerCount: config.playerCount, difficultyLevel: config.difficultyLevel, humanPlayerId,
         blindGrowth: economy.blind_growth, smallBlind_u: economy.SB_u, bigBlind_u: economy.BB_u,
         pointsPerUnit: economy.display_points_per_u,
-        phase: lifecycle.phase, next, currentActorId,
+        phase, next, currentActorId, humanDecision, workerFailure,
         street: hand.street, communityCards: hand.communityCards,
         ownHoleCards: facade.readOwnHand()?.ownHoleCards ?? [],
         buttonPlayerId, held_u: escrow.held_u,
@@ -102,34 +150,46 @@ async function openChallenge(selection: ReturnType<typeof readOfficialChallengeS
             positions: assignments.find(({ playerId }) => playerId === account.playerId)?.positions ?? [],
           } };
         }),
-        canFold: lifecycle.phase === 'WAITING' && currentActorId === humanPlayerId &&
-          decision?.actions.foldAvailable === true,
+        canFold: humanDecision?.actions.foldAvailable === true,
       };
     };
 
+    function act(requestId: string, selection: TableActionSelection) {
+      if (workerFailure) return { ok: false as const, code: workerFailure };
+      const result = facade.requestAction(requestId, selection);
+      // A successful action can synchronously dispatch a new human request on the next street.
+      if (result.ok && decision?.requestId === requestId) decision = undefined;
+      return result;
+    }
     const challenge = Object.freeze({
       read,
+      act,
       fold() {
         if (!decision || !read().canFold) return false;
-        const result = facade.requestAction(decision.requestId, { actionType: 'fold' });
-        if (result.ok) decision = undefined;
-        return result.ok;
+        return act(decision.requestId, { actionType: 'fold' }).ok;
+      },
+      async close() {
+        activeCoordinator.lifecycle.revokeHand();
+        workers.dispose();
+        try { await funding.close(); } finally { activeCoordinator.revoke(); }
       },
     });
     const first = challenge.read();
+    if (first.workerFailure) throw new ChallengeStartError(first.workerFailure, false);
     if (first.phase !== 'WAITING' || first.next !== 'AwaitAction' || first.ownHoleCards.length !== 2 ||
         first.currentActorId === null || first.currentActorId === undefined) {
       throw new Error('First hand is not awaiting action.');
     }
     return challenge;
   } catch (error) {
+    workers.dispose();
     try {
       await funding.close();
       coordinator?.revoke();
     } catch {
       throw new ChallengeStartError('FUNDING_CLEANUP_FAILED', false);
     }
-    if (!openingAccepted && error instanceof ChallengeStartError) throw error;
+    if (error instanceof ChallengeStartError) throw error;
     throw new ChallengeStartError('FIRST_HAND_UNAVAILABLE', !openingAccepted);
   }
 }

@@ -7,6 +7,8 @@ import { createPositionSnapshot } from '../../Src/domain/positions';
 import { SeatMap } from '../../Src/domain/seat-map';
 import { createChallengeHandLifecycle } from '../../Src/app/challenge-hand-lifecycle';
 import { createChallengeFunding } from '../../Src/app/challenge-funding';
+import { matchesDecisionFunding } from '../../Src/app/ai-decision-funding';
+import { isProjectedWorkerDecisionRequest } from '../../Src/domain/hand/HandWorkerBridge';
 import { createHandFlowTestRuntime } from '../fixtures/hand-flow-fixture';
 import { chromium } from '@playwright/test';
 import { globSync, readFileSync } from 'node:fs';
@@ -401,6 +403,30 @@ function realFixture({
 }
 
 type RealFixture = ReturnType<typeof realFixture>;
+
+it('W02 requires the AI snapshot to match the open D escrow and each account before dispatch', () => {
+  let posted: unknown;
+  const table = realFixture({ button: 'ai-1', worker: {
+    endpoint: new EventTarget(), addMessageListener() {}, removeMessageListener() {},
+    postMessage(request) { posted = request; },
+  } });
+  expect(table.facade.requestOpenHand().ok).toBe(true);
+  if (!isProjectedWorkerDecisionRequest(posted)) throw new Error('B2 did not issue the projected decision');
+  const request = posted;
+  const root = table.readFunding();
+  expect(matchesDecisionFunding(request, root, table.challengeId)).toBe(true);
+  expect(isProjectedWorkerDecisionRequest(structuredClone(request))).toBe(false);
+  const escrow = root.escrows[0];
+  if (escrow.status !== 'OPEN') throw new Error('Missing open escrow');
+  for (const corrupt of [
+    { ...root, challengeId: 'other' }, { ...root, escrows: [] }, { ...root, escrows: [escrow, escrow] },
+    { ...root, escrows: [{ ...escrow, held_u: 99 }] },
+    { ...root, escrows: [{ ...escrow, paidByPlayer_u: [escrow.paidByPlayer_u[0], escrow.paidByPlayer_u[0]] }] },
+    { ...root, accounts: root.accounts.map((a) => ({ ...a, available_u: a.available_u + 1 })) },
+    { ...root, accounts: root.accounts.map((a) => ({ ...a, physicalSeatId: 'P8' as const })) },
+  ]) expect(matchesDecisionFunding(request, corrupt, table.challengeId)).toBe(false);
+  expect(table.readFunding()).toBe(root);
+});
 
 function successful<T extends { readonly ok: boolean }>(result: T): Extract<T, { readonly ok: true }> {
   expect(result).toMatchObject({ ok: true });

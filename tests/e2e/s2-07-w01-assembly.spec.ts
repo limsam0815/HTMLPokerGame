@@ -14,9 +14,9 @@ test('production assembly shares one in-flight and completed result, rejecting c
     const seed = start({ ...selection, seed: 1 }).catch((error) => error.code);
     const challenge = await first;
     const replay = start(selection);
-    const next = await createProductionChallengeStarter().start(selection);
     const { identity, phase, next: nextAction, currentActorId, buttonPlayerId, seats, held_u,
       communityCards, ownHoleCards } = challenge.read();
+    const next = await createProductionChallengeStarter().start(selection);
     return {
       samePending: first === concurrent, sameReplay: first === replay, sameCapability: challenge === await replay,
       conflict: await conflict, seed: await seed, freshIdentity: next.read().identity.challengeId !== identity.challengeId,

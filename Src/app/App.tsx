@@ -9,7 +9,7 @@ interface AppProps {
 function FirstHand({ challenge }: { readonly challenge: ProductionChallenge }) {
   const [view, setView] = useState(challenge.read);
   useEffect(() => {
-    if (view.phase !== 'READY') return;
+    if (view.phase !== 'READY' && view.phase !== 'WAITING') return;
     const timer = window.setInterval(() => setView(challenge.read()), 200);
     return () => window.clearInterval(timer);
   }, [challenge, view.phase]);
@@ -17,8 +17,9 @@ function FirstHand({ challenge }: { readonly challenge: ProductionChallenge }) {
   const isHumanTurn = view.currentActorId === view.humanPlayerId;
   const state = view.phase === 'SETTLED' ? '首手已结算并归档'
     : view.phase === 'READY' ? '正在确认结算与归档'
-      : view.phase !== 'WAITING' ? '首手运行已停止'
-        : isHumanTurn ? '轮到你行动' : '等待正式 AI Worker 接入';
+      : view.workerFailure ? `首手已暂停（${view.workerFailure}）`
+        : view.phase !== 'WAITING' ? '首手运行已停止'
+          : isHumanTurn ? '轮到你行动' : 'AI 正在行动';
 
   return (
     <>
