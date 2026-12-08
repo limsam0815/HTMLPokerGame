@@ -1,0 +1,36 @@
+{
+  "version": "P01-V1.0-2026-11-17",
+  "method": "B-W02 static reference + boss approved 2 anchor overrides + D03-B SeatMap + unified economy",
+  "configs": 96,
+  "ai_rows": 432,
+  "combinations": 24,
+  "D4_N6": {
+    "菜鸟": 0,
+    "普通": 4,
+    "高手": 2,
+    "职业": 0
+  },
+  "D8_N6": {
+    "菜鸟": 0,
+    "普通": 0,
+    "高手": 2,
+    "职业": 4
+  },
+  "verified": "static schema / amount / count / reference / SeatMap checks only",
+  "not_verified": [
+    "real poker engine",
+    "D0 friendliness",
+    "AI ability ordering",
+    "D10 coordination rate",
+    "D11 quality",
+    "economy balance",
+    "browser performance"
+  ],
+  "sha256": {
+    "24组合候选参数来源对照.csv": "5e1ec6eef53ede74bc5f7648f1ad6669dedaae551a1e980ef132d654ea0e4cd9",
+    "96种正式难度包_V1.0.csv": "7941d6564e349be0bed61a94397cb26806a8798eb6842e3d7631d1ca9668342a",
+    "24种人格智商正式参数_V1.0.json": "a8c42c874f416a84512c5f06d73ca32a7acee66be7346cd5c2df315582712cb6",
+    "96种正式难度包_V1.0.json": "3c42de4b186d4393d5a56e811543f1d14efd53b9894d69bdcc077aeb9e389853",
+    "432条逐AI阵容明细_V1.0.csv": "8dae77154570df46689da05c22dab0f4af77c53a0025d9ddf1333356926b340b"
+  }
+}
