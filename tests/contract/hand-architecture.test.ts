@@ -204,7 +204,7 @@ function allowedEdge(
         (from === fundingOpenActionTest && lifecycleFactoryOnly)));
   }
   if (to === approvedRuleProfile) {
-    return from === challengeLifecycle || from === productionChallenge || from === 'src/app/official-challenge-config.ts' ||
+    return from === challengeLifecycle || from === 'src/app/official-challenge-config.ts' ||
       (!production && [appInjectionTest, terminalRuntimeTest].includes(from));
   }
   if (to === terminalRuntime) return from === challengeLifecycle || (!production && from === terminalRuntimeTest);
@@ -299,7 +299,8 @@ function expandGlob(vite: ViteDevServer, importer: string, reference: Extract<De
   }).map((file) => resolve(root, file));
 }
 
-async function auditGraph(vite: ViteDevServer, production: boolean, entries: string[], fixtures: Map<string, string> = new Map()): Promise<string[]> {
+async function auditGraph(vite: ViteDevServer, production: boolean, entries: string[],
+  fixtures: Map<string, string> = new Map(), workerRuntime = false): Promise<string[]> {
   const visited = new Set<string>();
   const violations: string[] = [];
   const queue = entries.map((file) => resolve(root, file));
@@ -316,6 +317,12 @@ async function auditGraph(vite: ViteDevServer, production: boolean, entries: str
     const visitEdge = (resolvedFile: string, typeOnly = false, facadeOnly = false, lifecycleFactoryOnly = false,
       fundingBrowserImport?: 'coordinator' | 'lifecycle') => {
       const to = key(resolvedFile);
+      if (workerRuntime && typeOnly) return;
+      if (workerRuntime && (to.startsWith('src/app/') || to.startsWith('src/domain/funding/') ||
+          to.startsWith('src/domain/hand/') && to !== workerBridge)) {
+        violations.push(`${from} -> ${to}`);
+        return;
+      }
       if (!allowedEdge(from, to, production, typeOnly, facadeOnly, lifecycleFactoryOnly, fundingBrowserImport)) {
         violations.push(`${from} -> ${to}`);
       }
@@ -385,6 +392,14 @@ describe('A06 hand architecture import and export boundaries', () => {
     expect(checkBarrel(parse('probe.ts', "export type { PublicHandView } from './HandTypes';"))).toEqual([]);
     expect(checkBarrel(parse('probe.ts', "export type { Internal as PublicHandView } from './HandTypes';"))).not.toEqual([]);
     expect(checkBarrel(parse('probe.ts', "export * from './HandTypes';"))).not.toEqual([]);
+  });
+
+  it('keeps app, funding, and hand-owner capabilities outside the production Worker runtime graph', async () => {
+    const worker = 'Src/ai/production-ai-worker.ts';
+    const core = 'src/domain/ai/ordinary-nlhe-decision.ts';
+    expect(await auditGraph(vite, true, [worker], new Map(), true)).toEqual([]);
+    const fixtures = new Map([[core, "import '../../app/challenge-funding';"]]);
+    expect(await auditGraph(vite, true, [worker], fixtures, true)).toContain(`${core} -> src/app/challenge-funding.ts`);
   });
 
   it.each([

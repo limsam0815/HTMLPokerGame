@@ -26,7 +26,8 @@ import {
   type VersionStamp,
 } from './HandSession';
 import type { EventCursor, HandEvent, PlayerHandAccess, PlayerHandView, PublicHandAccess, PublicHandView } from './HandTypes';
-import { createWorkerDecisionRequest, parseWorkerActionReply } from './HandWorkerBridge';
+import { createWorkerDecisionRequest, parseWorkerActionReply,
+  type WorkerEndpointFailure, type WorkerEndpointFailureListener } from './HandWorkerBridge';
 
 type HandFactory = ReturnType<typeof createHandSessionFactory>;
 
@@ -58,6 +59,8 @@ export type HandFlowEndpointSpec = EndpointIdentity & (
     readonly postMessage: (message: unknown) => void;
     readonly addMessageListener: (listener: WorkerListener) => void;
     readonly removeMessageListener: (listener: WorkerListener) => void;
+    readonly addFailureListener?: (listener: WorkerEndpointFailureListener) => void;
+    readonly removeFailureListener?: (listener: WorkerEndpointFailureListener) => void;
   }
   | {
     readonly kind: 'ai';
@@ -236,6 +239,7 @@ interface CoordinatorRoot {
   readonly opened?: OpenedHand;
   readonly activeBinding?: { readonly flow: HandFlowAccess; readonly dispose: () => void };
   readonly closed: boolean;
+  readonly endpointFailure?: WorkerEndpointFailure['code'];
   readonly presentationReadyCursor?: EventCursor;
   readonly handoff?: TerminalHandOff;
   readonly handoffFailure?: string;
@@ -263,6 +267,10 @@ function assertEndpointCoverage(seatMap: SeatMap, specs: readonly HandFlowEndpoi
     if (spec.kind === 'ai' && spec.availability !== 'unavailable' && (typeof spec.postMessage !== 'function' ||
         typeof spec.addMessageListener !== 'function' || typeof spec.removeMessageListener !== 'function')) {
       throw new TypeError('AI endpoints require postMessage, addMessageListener and removeMessageListener functions.');
+    }
+    if (spec.kind === 'ai' && spec.availability !== 'unavailable' && (spec.addFailureListener !== undefined || spec.removeFailureListener !== undefined) &&
+        (typeof spec.addFailureListener !== 'function' || typeof spec.removeFailureListener !== 'function')) {
+      throw new TypeError('AI endpoints must support both adding and removing failure listeners.');
     }
     if (spec.kind === 'human' && typeof spec.postHumanDecision !== 'function') {
       throw new TypeError('Human endpoints require a postHumanDecision function.');
@@ -536,8 +544,8 @@ function createHandFlowCoordinator(
       return opened ? composition.execution.current(opened.scope)?.epoch : undefined;
     },
     beginHand: () => {
-      const { opened, closed } = coordinatorCell.current;
-      if (!opened || closed) throw new Error('The hand must be open before hand execution can begin.');
+      const { opened, closed, endpointFailure } = coordinatorCell.current;
+      if (!opened || closed || endpointFailure) throw new Error('The hand must be open and healthy before execution can begin.');
       return composition.execution.issue(opened.scope).epoch;
     },
     revokeHand: () => {
@@ -572,7 +580,9 @@ function createHandFlowCoordinator(
       funding?.retireRuntime(runtime);
       return undefined;
     }
-    return result.value;
+    return coordinatorCell.current.endpointFailure
+      ? Object.freeze({ ...result.value, health: 'FROZEN' as const })
+      : result.value;
   }
 
   function terminalHandoff(snapshot: FlowSnapshot): TerminalHandOff | undefined {
@@ -610,10 +620,19 @@ function createHandFlowCoordinator(
     replace({ pendingByEndpoint: remaining });
   }
 
+  function freezeOnWorkerFailure(code: WorkerEndpointFailure['code']): void {
+    const { opened, closed, endpointFailure } = coordinatorCell.current;
+    if (!opened || closed || endpointFailure || !opened.flow.inspect().ok) return;
+    replace({ endpointFailure: code, pendingByEndpoint: new Map() });
+    composition.execution.revoke(opened.scope);
+    reportFailure('endpoint', code);
+  }
+
   function acceptReply(endpoint: object, requestId: string, selection: TableActionSelection, worker = false): CommandResult {
     const base = coordinatorCell.current;
     const { opened, closed, completedByRequest, pendingByEndpoint } = base;
     if (!opened || closed) return rejected('UNAUTHORIZED');
+    if (base.endpointFailure) return rejected('MATCH_NOT_RUNNING');
     if (committing) return rejected('COMMIT_CONFLICT');
     const port = composition.resolveActiveSeatPort(endpoint);
     if (!port) return rejected('UNAUTHORIZED');
@@ -672,7 +691,9 @@ function createHandFlowCoordinator(
     return result;
   }
 
-  function installWorkerListeners(detachListeners: (() => void)[]): void {
+  function installWorkerListeners(
+    detachListeners: (() => void)[], onOpeningFailure: (code: WorkerEndpointFailure['code']) => void,
+  ): void {
     for (const { spec } of endpointRecords) {
       if (spec.kind !== 'ai' || spec.availability === 'unavailable') continue;
       const { endpoint } = spec;
@@ -698,6 +719,23 @@ function createHandFlowCoordinator(
         spec.removeMessageListener(listener);
       });
       spec.addMessageListener(listener);
+      if (spec.addFailureListener && spec.removeFailureListener) {
+        const failureListener: WorkerEndpointFailureListener = (failure) => {
+          const { opened, closed, pendingByEndpoint } = coordinatorCell.current;
+          if (!attached || closed || failure.endpoint !== endpoint) return;
+          if (failure.requestId !== undefined && pendingByEndpoint.get(endpoint)?.requestId !== failure.requestId) return;
+          if (!opened) {
+            onOpeningFailure(failure.code);
+            return;
+          }
+          freezeOnWorkerFailure(failure.code);
+        };
+        detachListeners.push(() => {
+          attached = false;
+          spec.removeFailureListener?.(failureListener);
+        });
+        spec.addFailureListener(failureListener);
+      }
     }
   }
 
@@ -710,6 +748,7 @@ function createHandFlowCoordinator(
     const reservation = reserveEndpoints(handoff);
     if (!reservation) return { ok: false as const, code: 'ENDPOINT_IN_USE' };
     const detachListeners: (() => void)[] = [];
+    let openingFailure: WorkerEndpointFailure['code'] | undefined;
     const dispose = () => {
       for (const detach of detachListeners.splice(0).reverse()) {
         try {
@@ -739,10 +778,14 @@ function createHandFlowCoordinator(
     };
     try {
       try {
-        installWorkerListeners(detachListeners);
+        installWorkerListeners(detachListeners, (code) => {
+          openingFailure = code;
+          composition.execution.revoke(openingScope);
+        });
       } catch {
         return { ok: false as const, code: 'WORKER_LISTENER_INSTALL_FAILED' };
       }
+      if (openingFailure) return { ok: false as const, code: openingFailure };
       const result = funding
         ? composition.factory.open(grant, bindings, permit, { runtime, prepare })
         : composition.factory.open(grant, bindings, permit);
@@ -870,15 +913,26 @@ function createHandFlowCoordinator(
     const request = Object.freeze({ requestId, actions: decisionOptions(decision.envelope) });
     if (endpoint.spec.kind === 'ai') {
       try {
-        endpoint.spec.postMessage(createWorkerDecisionRequest(requestId, view.value, decision.envelope, snapshot.betting));
+        const history = opened.publicAccess.readEvents(null);
+        if (!history.ok || !sameCursor(history.value.nextCursor, snapshot.cursor)) {
+          removePending(pending);
+          reportFailure('endpoint', 'PUBLIC_HISTORY_UNAVAILABLE');
+          return;
+        }
+        endpoint.spec.postMessage(createWorkerDecisionRequest(requestId, view.value, decision.envelope,
+          snapshot.betting, history.value.events));
       } catch (error) {
         if (error instanceof RangeError && error.message === INVALID_D0_CARD_MODEL) {
           removePending(pending);
           reportFailure('endpoint', INVALID_D0_CARD_MODEL);
           return;
         }
-        removePending(pending);
-        reportFailure('endpoint', 'WORKER_POST_FAILED');
+        if (endpoint.spec.addFailureListener) {
+          freezeOnWorkerFailure('WORKER_POST_FAILED');
+        } else {
+          removePending(pending);
+          reportFailure('endpoint', 'WORKER_POST_FAILED');
+        }
       }
       return;
     }

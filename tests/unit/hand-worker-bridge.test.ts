@@ -3,7 +3,7 @@ import { Card } from '../../Src/domain/cards';
 import type { LegalEnvelope } from '../../Src/domain/betting';
 import { createPositionSnapshot } from '../../Src/domain/positions';
 import { SeatMap } from '../../Src/domain/seat-map';
-import type { PlayerHandView } from '../../Src/domain/hand/HandTypes';
+import type { HandEvent, PlayerHandView } from '../../Src/domain/hand/HandTypes';
 import {
   createWorkerDecisionRequest,
   parseWorkerActionReply,
@@ -19,6 +19,16 @@ const seatMap = SeatMap.create([
 const positionSnapshot = createPositionSnapshot(seatMap, 'human');
 const ownCards = Object.freeze([new Card(14, 'spades'), new Card(13, 'spades')]) as PlayerHandView['ownHoleCards'];
 const publicCards = Object.freeze([new Card(2, 'clubs'), new Card(3, 'clubs'), new Card(4, 'clubs')]);
+const flopEvent: HandEvent = {
+  type: 'StreetDealt', street: 'flop', cards: publicCards, handId, id: 'public-event-2', seq: 2,
+  batchId: 'private-batch-id', offset: 0, mode: 'DealNextStreet', handRevision: 2, bettingRevision: 2,
+};
+const history: readonly HandEvent[] = [{
+  ...flopEvent, type: 'ActionCommitted', id: 'public-event-1', seq: 1, mode: 'Action',
+  action: { actorId: 'human', actionId: 'internal-command-id', actionType: 'call', paid_u: 1,
+    resultingContribution_u: 2, resultingPlayerStatus: 'active', revision: 1,
+    roundStatus: 'open', endReason: null },
+}, flopEvent];
 const view: PlayerHandView = Object.freeze({
   handId,
   revision: 1,
@@ -74,7 +84,7 @@ const betting: WorkerBettingProjection = Object.freeze({
 
 describe('authority-free Worker bridge', () => {
   it('projects only public table facts, the routed player hand, and legal action options', () => {
-    const request = createWorkerDecisionRequest('request-1', view, legal, betting);
+    const request = createWorkerDecisionRequest('request-1', view, legal, betting, history);
     const serialized = JSON.stringify(request);
 
     expect(request.hand.viewerId).toBe('ai-1');
@@ -95,7 +105,7 @@ describe('authority-free Worker bridge', () => {
     expect(Object.isFrozen(request.hand)).toBe(true);
     expect(Object.isFrozen(request.betting.players[0])).toBe(true);
     expect(Object.isFrozen(request.legal.betTargetRange)).toBe(true);
-    expect(() => createWorkerDecisionRequest('request-2', { ...view, viewerId: 'ai-2' }, legal, betting))
+    expect(() => createWorkerDecisionRequest('request-2', { ...view, viewerId: 'ai-2' }, legal, betting, history))
       .toThrow('Worker decision inputs do not identify the routed player.');
   });
 
@@ -106,7 +116,7 @@ describe('authority-free Worker bridge', () => {
       revealedPlayerIds: ['human'],
       revealedHoleCards: [{ playerId: 'human', cards: revealedCards }],
     };
-    const request = createWorkerDecisionRequest('request-2', viewWithReveals, legal, betting);
+    const request = createWorkerDecisionRequest('request-2', viewWithReveals, legal, betting, history);
     const { positionSnapshot: position, revealedHoleCards } = request.hand;
 
     expect(request).toStrictEqual(structuredClone(request));
@@ -120,6 +130,25 @@ describe('authority-free Worker bridge', () => {
       expect(Object.keys(card).sort()).toEqual(['id', 'rank', 'suit']);
       expect(Object.isFrozen(card)).toBe(true);
     }
+  });
+
+  it('D5-ENT-06 projects only public action and street fields in order from the current hand', () => {
+    const events: readonly HandEvent[] = [
+      { ...flopEvent, type: 'HoleCardsDealt', dealOrder: ['human', 'ai-1', 'ai-2'] },
+      ...history,
+      { ...flopEvent, type: 'HoleCardsRevealed', reveals: [{ playerId: 'ai-2', cards: ownCards }] },
+    ];
+    const request = createWorkerDecisionRequest('history', view, legal, betting, events);
+    expect(request.history).toStrictEqual([
+      { type: 'ActionCommitted', street: 'preflop', actorId: 'human', actionType: 'call',
+        paid_u: 1, resultingContribution_u: 2, resultingPlayerStatus: 'active' },
+      { type: 'StreetDealt', street: 'flop' },
+    ]);
+    expect(Object.isFrozen(request.history) && request.history.every(Object.isFrozen)).toBe(true);
+    expect(() => createWorkerDecisionRequest('history', view, legal, betting, []))
+      .toThrow('current street');
+    expect(() => createWorkerDecisionRequest('history', view, legal, betting, [{ ...flopEvent, handId: 'another' }]))
+      .toThrow('different hand');
   });
 
   it('accepts a matching identity-free action selection, including All-in intent', () => {

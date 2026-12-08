@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Deck } from '../../Src/domain/cards';
+import type { WorkerEndpointFailureListener } from '../../Src/domain/hand/HandWorkerBridge';
 import {
   createHandFlowFixture,
   createHandFlowTestRuntime,
@@ -247,6 +248,134 @@ describe('challenge runtime endpoint occupancy', () => {
 });
 
 describe('strict hand-flow endpoint transport', () => {
+  it.each(['WORKER_ERROR', 'WORKER_MESSAGE_ERROR', 'WORKER_TIMEOUT', 'WORKER_TERMINATED'] as const)(
+    'D5-ENT-06 clears in-flight authority and freezes the active hand on %s', (code) => {
+      const addFailureListener = vi.fn<(listener: WorkerEndpointFailureListener) => void>();
+      const removeFailureListener = vi.fn<(listener: WorkerEndpointFailureListener) => void>();
+      const verifyFunding = vi.fn(() => true);
+      const fixture = createHandFlowFixture(2, {}, 'ai-1', {
+        verifyFunding,
+        transformEndpoints: ([human, ai]) => [human, { ...ai, addFailureListener, removeFailureListener }],
+      });
+      const { coordinator, endpoints } = fixture;
+      const endpoint = endpoints[1].endpoint;
+      const [notify] = addFailureListener.mock.calls[0];
+      coordinator.requestDecision('ai-1');
+      const requestId = fixture.workerRequests.get('ai-1')!.requestId;
+      const before = coordinator.getStatus();
+      notify({ endpoint: endpoints[0].endpoint, code, requestId });
+      notify({ endpoint, code, requestId: 'stale' });
+      expect(coordinator.getStatus()).toEqual(before);
+      expect(fixture.failure).not.toHaveBeenCalled();
+
+      notify({ endpoint, code, requestId });
+      notify({ endpoint, code });
+      expect(fixture.failure).toHaveBeenCalledExactlyOnceWith({ kind: 'endpoint', code });
+      expect(coordinator.lifecycle.requestHandPermit()).toBeUndefined();
+      expect(() => coordinator.lifecycle.beginHand()).toThrow();
+      expect(coordinator.getStatus()).toEqual({ ...before, health: 'FROZEN' });
+      coordinator.requestDecision('ai-1');
+      expect(workerTransport(fixture).postMessage).toHaveBeenCalledOnce();
+      const channel = fixture.workerChannels.get('ai-1')!;
+      for (const actionType of ['call', 'call', 'fold']) {
+        channel.dispatchEvent(new MessageEvent('message', { data: { requestId, selection: { actionType } } }));
+      }
+      expect(coordinator.readEvents(before.cursor)).toEqual({ ok: true, events: [], nextCursor: before.cursor });
+      expect(coordinator.getStatus().version).toEqual(before.version);
+      expect(verifyFunding).not.toHaveBeenCalled();
+      expect(coordinator.revoke()).toBe(true);
+      expect(removeFailureListener).toHaveBeenCalledExactlyOnceWith(notify);
+      const failures = fixture.failure.mock.calls.length;
+      notify({ endpoint, code });
+      expect(fixture.failure).toHaveBeenCalledTimes(failures);
+    },
+  );
+
+  it('D5-ENT-06 accepts an unscoped crash after opening before the first AI dispatch', () => {
+    const addFailureListener = vi.fn<(listener: WorkerEndpointFailureListener) => void>();
+    const fixture = createHandFlowFixture(2, {}, 'human', {
+      transformEndpoints: ([human, ai]) => [human, { ...ai, addFailureListener, removeFailureListener: vi.fn() }],
+    });
+    const pendingHuman = fixture.requestHumanDecision();
+    const before = fixture.coordinator.getStatus();
+    const [notify] = addFailureListener.mock.calls[0];
+    notify({ endpoint: fixture.endpoints[1].endpoint, code: 'WORKER_ERROR' });
+    expect(fixture.coordinator.submitHuman(fixture.endpoints[0].endpoint, pendingHuman.requestId, { actionType: 'call' }))
+      .toMatchObject({ ok: false, code: 'MATCH_NOT_RUNNING' });
+    expect(workerTransport(fixture).postMessage).not.toHaveBeenCalled();
+    expect(fixture.coordinator.getStatus()).toEqual({ ...before, health: 'FROZEN' });
+  });
+
+  it('D5-ENT-06 freezes a production transport on a synchronous post failure', () => {
+    const prepared = prepareHandFlowFixture(2, {}, 'ai-1', {
+      transformEndpoints: ([human, ai]) => [human, { ...ai, addFailureListener: vi.fn(), removeFailureListener: vi.fn() }],
+    });
+    workerTransport(prepared).postMessage.mockImplementation(() => { throw new Error('post failed'); });
+    const { coordinator } = activate(prepared);
+    const before = coordinator.getStatus();
+    coordinator.requestDecision('ai-1');
+    expect(prepared.failure).toHaveBeenCalledExactlyOnceWith({ kind: 'endpoint', code: 'WORKER_POST_FAILED' });
+    expect(coordinator.getStatus()).toEqual({ ...before, health: 'FROZEN' });
+    expect(coordinator.lifecycle.requestHandPermit()).toBeUndefined();
+  });
+
+  it('D5-ENT-06 isolates stale failure callbacks and timeouts when a later hand owns the endpoint', () => {
+    const runtime = createHandFlowTestRuntime();
+    const channel = new EventTarget();
+    const firstSubscribe = vi.fn<(listener: WorkerEndpointFailureListener) => void>();
+    const first = prepareHandFlowFixture(2, {}, 'ai-1', {
+      runtime, workerChannel: () => channel,
+      transformEndpoints: ([human, ai]) => [human, { ...ai, addFailureListener: firstSubscribe, removeFailureListener: vi.fn() }],
+    });
+    const original = activate(first).coordinator;
+    original.requestDecision('ai-1');
+    const requestId = first.workerRequests.get('ai-1')!.requestId;
+    expect(original.revoke()).toBe(true);
+    const [oldListener] = firstSubscribe.mock.calls[0];
+    const next = prepareHandFlowFixture(2, {}, 'ai-1', {
+      runtime, openingKey: 'opening-2', workerChannel: () => channel,
+      transformEndpoints: ([human, ai]) => [human, { ...ai, removeFailureListener: vi.fn(),
+        addFailureListener: (listener: WorkerEndpointFailureListener) =>
+          listener({ endpoint: channel, code: 'WORKER_TIMEOUT', requestId }),
+      }],
+    });
+    const current = activate(next).coordinator;
+    oldListener({ endpoint: channel, code: 'WORKER_ERROR' });
+    expect(current.getStatus().health).toBe('ACTIVE');
+    workerCall(next, current);
+    expect(next.failure).not.toHaveBeenCalled();
+  });
+
+  it('D5-ENT-06 rolls back a Worker which fails while opening listeners are being installed', () => {
+    const removeFailureListener = vi.fn();
+    const prepared = prepareHandFlowFixture(2, {}, 'ai-1', {
+      transformEndpoints: ([human, ai]) => [human, { ...ai, removeFailureListener,
+        addFailureListener: (notify: WorkerEndpointFailureListener) =>
+          notify({ endpoint: ai.endpoint, code: 'WORKER_TERMINATED' }),
+      }],
+    });
+    const coordinator = prepared.runtime.host.createCoordinator(prepared.options);
+    coordinator.lifecycle.beginOpening();
+    expect(coordinator.open(prepared.grant)).toEqual({ ok: false, code: 'WORKER_TERMINATED' });
+    expect(prepared.runtime.readCommittedBlinds).not.toHaveBeenCalled();
+    expect(prepared.runtime.randomSource.nextInt).not.toHaveBeenCalled();
+    expect(removeFailureListener).toHaveBeenCalledOnce();
+    expect(workerTransport(prepared).removeMessageListener).toHaveBeenCalledOnce();
+    expect(coordinator.lifecycle.requestOpeningPermit()).toBeUndefined();
+    expect(coordinator.readEvents(null)).toMatchObject({ ok: false });
+  });
+
+  it('D5-ENT-06 routes same-hand public actions and streets through the actual B2 request', () => {
+    const fixture = createHandFlowFixture();
+    reachFlop(fixture);
+    fixture.coordinator.requestDecision('ai-1');
+    expect(fixture.workerRequests.get('ai-1')?.payload).toMatchObject({ history: [
+      { type: 'ActionCommitted', street: 'preflop', actorId: 'human', actionType: 'call', paid_u: 1 },
+      { type: 'ActionCommitted', street: 'preflop', actorId: 'ai-1', actionType: 'check', paid_u: 0 },
+      { type: 'StreetDealt', street: 'flop' },
+    ] });
+  });
+
   it.each([
     { id: 'P2-01', seat: 1, field: 'postMessage', value: undefined },
     { id: 'P2-02', seat: 1, field: 'addMessageListener', value: undefined },

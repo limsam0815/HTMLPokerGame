@@ -3,7 +3,7 @@ import type { Card } from '../cards';
 import { D0_BOARD_CARD_COUNT, INVALID_D0_CARD_MODEL } from '../ai/d0-card-contract';
 import type { PositionSnapshot } from '../positions';
 import type { PlayerId } from '../seat-map';
-import type { PlayerHandView } from './HandTypes';
+import type { HandEvent, PlayerHandView, PublicActionOutcome } from './HandTypes';
 
 export type WorkerActionType = 'fold' | 'check' | 'call' | 'bet' | 'raise' | 'all-in';
 
@@ -48,7 +48,21 @@ export interface WorkerDecisionRequest {
   readonly hand: WorkerHandView;
   readonly betting: WorkerBettingProjection;
   readonly legal: WorkerLegalOptions;
+  readonly history: readonly WorkerPublicHistoryEntry[];
 }
+
+export type WorkerPublicHistoryEntry =
+  | { readonly type: 'StreetDealt'; readonly street: Exclude<BettingStreet, 'preflop'> }
+  | ({ readonly type: 'ActionCommitted'; readonly street: BettingStreet } &
+    Pick<PublicActionOutcome, 'actorId' | 'actionType' | 'paid_u' | 'resultingContribution_u' | 'resultingPlayerStatus'>);
+
+export interface WorkerEndpointFailure {
+  readonly endpoint: object;
+  readonly code: 'WORKER_ERROR' | 'WORKER_MESSAGE_ERROR' | 'WORKER_TIMEOUT' | 'WORKER_TERMINATED' | 'WORKER_POST_FAILED';
+  readonly requestId?: string;
+}
+
+export type WorkerEndpointFailureListener = (failure: WorkerEndpointFailure) => void;
 
 type WorkerCard = Pick<Card, 'rank' | 'suit' | 'id'>;
 type WorkerHoleCards = readonly [WorkerCard, WorkerCard];
@@ -126,6 +140,7 @@ function projectDecisionRequest(
   view: PlayerHandView,
   legal: LegalEnvelope,
   betting: WorkerBettingProjection,
+  publicEvents: readonly HandEvent[],
 ): WorkerDecisionRequest {
   if (typeof requestId !== 'string' || requestId.trim() === '' ||
       view.viewerId !== legal.actorId || betting.currentActorId !== view.viewerId ||
@@ -182,7 +197,21 @@ function projectDecisionRequest(
     betTargetRange: copyRange(legal.betTargetRange),
     raiseTargetRange: copyRange(legal.raiseTargetRange),
   });
-  return Object.freeze({ requestId, hand, betting: bettingView, legal: options });
+  let street: BettingStreet = 'preflop';
+  const history: WorkerPublicHistoryEntry[] = [];
+  for (const event of publicEvents) {
+    if (event.handId !== hand.handId) throw new TypeError('Public history belongs to a different hand.');
+    if (event.type === 'StreetDealt') {
+      street = event.street;
+      history.push(Object.freeze({ type: 'StreetDealt', street }));
+    } else if (event.type === 'ActionCommitted') {
+      const { actorId, actionType, paid_u, resultingContribution_u, resultingPlayerStatus } = event.action;
+      history.push(Object.freeze({ type: 'ActionCommitted', street, actorId, actionType, paid_u,
+        resultingContribution_u, resultingPlayerStatus }));
+    }
+  }
+  if (street !== hand.street) throw new TypeError('Public history does not reach the current street.');
+  return Object.freeze({ requestId, hand, betting: bettingView, legal: options, history: Object.freeze(history) });
 }
 
 export function parseWorkerActionReply(expectedRequestId: string, input: unknown): WorkerReplyResult {
